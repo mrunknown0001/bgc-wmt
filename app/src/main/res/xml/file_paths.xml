@@ -4,4 +4,8 @@
     <cache-path
         name="camera"
         path="camera/" />
+    <!-- Chat attachments downloaded to open with another app. -->
+    <cache-path
+        name="im"
+        path="im/" />
 </paths>

@@ -1,15 +1,22 @@
 package com.wmt.app.ui.messages
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.wmt.app.data.im.ImAttachmentFiles
+import com.wmt.app.data.im.OpenResult
 import com.wmt.app.data.repository.ImNotice
 import com.wmt.app.data.repository.ImRepository
+import com.wmt.app.domain.im.ImAttachment
 import com.wmt.app.domain.im.ImConversation
 import com.wmt.app.domain.im.ImMe
 import com.wmt.app.domain.im.ImMessage
+import com.wmt.app.domain.im.PendingFile
+import com.wmt.app.domain.im.filesProblem
 import com.wmt.app.domain.im.canDelete
 import com.wmt.app.domain.im.activeTypers
 import com.wmt.app.domain.im.canEdit
@@ -20,7 +27,9 @@ import com.wmt.app.domain.im.wrapSelection
 import com.wmt.app.util.AppError
 import com.wmt.app.util.Resource
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -62,6 +71,8 @@ data class ComposerState(
     /** The message being edited, or null when composing a new one. */
     val editing: ImMessage? = null,
     val saving: Boolean = false,
+    /** Picked files, sent with the next message. */
+    val files: List<PendingFile> = emptyList(),
 )
 
 /** What the long-press menu offers on a message. */
@@ -74,6 +85,9 @@ sealed interface ChatEvent {
 
     /** The conversation is gone for me; the screen closes with [message]. */
     data class Close(val message: String) : ChatEvent
+
+    /** A downloaded attachment, ready to hand to another app. */
+    data class OpenFile(val intent: Intent) : ChatEvent
 }
 
 private const val CLOCK_MS = 1_000L
@@ -84,6 +98,7 @@ private data class LoadFlags(val loading: Boolean = true, val loadingOlder: Bool
 class ChatViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     private val repository: ImRepository,
+    private val files: ImAttachmentFiles,
 ) : ViewModel() {
 
     val conversationId: Long = checkNotNull(savedStateHandle.get<Long>("conversationId"))
@@ -231,10 +246,53 @@ class ChatViewModel @Inject constructor(
             return
         }
         val text = state.text.text
-        if (text.isBlank()) return
+        if (text.isBlank() && state.files.isEmpty()) return
         if (text.length > maxBodyLength()) return
-        repository.send(conversationId, text)
-        _composer.update { it.copy(text = TextFieldValue("")) }
+        repository.send(conversationId, text, state.files)
+        _composer.update { it.copy(text = TextFieldValue(""), files = emptyList()) }
+    }
+
+    /**
+     * Files from the picker, checked against the server's limits before anything is
+     * uploaded. A refused file is named; the others are kept.
+     */
+    fun addFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val limits = repository.state.value.me?.limits ?: return
+        viewModelScope.launch {
+            val picked = withContext(Dispatchers.IO) { uris.map(files::describe) }
+            val accepted = mutableListOf<PendingFile>()
+            var refusal: String? = null
+            for (file in picked) {
+                val problem = filesProblem(_composer.value.files.size + accepted.size, listOf(file), limits)
+                if (problem == null) accepted += file else if (refusal == null) refusal = problem
+            }
+            _composer.update { it.copy(files = it.files + accepted) }
+            refusal?.let { _events.send(ChatEvent.Announce(it)) }
+        }
+    }
+
+    fun removeFile(file: PendingFile) = _composer.update { it.copy(files = it.files - file) }
+
+    fun openAttachment(attachment: ImAttachment) {
+        viewModelScope.launch {
+            when (val result = files.open(attachment)) {
+                is OpenResult.Opened -> _events.send(ChatEvent.OpenFile(result.intent))
+                OpenResult.Expired -> {
+                    repository.markAttachmentExpired(conversationId, attachment.id)
+                    _events.send(ChatEvent.Announce("Attachment expired"))
+                }
+                OpenResult.Gone -> _events.send(ChatEvent.Announce("This file is no longer available"))
+                is OpenResult.Failed -> _events.send(ChatEvent.Announce(result.message))
+            }
+        }
+    }
+
+    fun saveAttachment(attachment: ImAttachment) {
+        viewModelScope.launch {
+            val started = files.save(attachment)
+            _events.send(ChatEvent.Announce(if (started) "Saving ${attachment.name} to Downloads" else "Couldn't save the file."))
+        }
     }
 
     fun maxBodyLength(): Int = repository.state.value.me?.limits?.maxBodyLength?.takeIf { it > 0 } ?: Int.MAX_VALUE

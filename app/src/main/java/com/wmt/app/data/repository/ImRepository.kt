@@ -374,6 +374,23 @@ class ImRepository @Inject constructor(
         return result.discard()
     }
 
+    /** A download answered 410: show "Attachment expired" from now on. */
+    fun markAttachmentExpired(conversationId: Long, attachmentId: Long) {
+        updateMessages(conversationId) { items ->
+            items.map { message ->
+                if (message.attachments.none { it.id == attachmentId }) {
+                    message
+                } else {
+                    message.copy(
+                        attachments = message.attachments.map {
+                            if (it.id == attachmentId) it.copy(expired = true, apiUrl = null, inlineUrl = null) else it
+                        },
+                    )
+                }
+            }
+        }
+    }
+
     /** An edit or a delete: the copy held by id is replaced, and the preview follows. */
     private fun replaceConfirmed(conversationId: Long, message: ImMessage) {
         putMessages(conversationId, listOf(message))

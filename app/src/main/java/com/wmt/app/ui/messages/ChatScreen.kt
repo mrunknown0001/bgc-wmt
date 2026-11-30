@@ -1,6 +1,8 @@
 package com.wmt.app.ui.messages
 
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -26,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -77,7 +80,9 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.wmt.app.domain.im.ImAttachment
 import com.wmt.app.domain.im.ImConversation
+import com.wmt.app.domain.im.PendingFile
 import com.wmt.app.domain.im.ImMessage
 import com.wmt.app.domain.im.ReceiptStatus
 import com.wmt.app.domain.im.SendState
@@ -97,6 +102,13 @@ fun ChatScreen(
     val composer by viewModel.composer.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
+    var viewing by remember { mutableStateOf<ImAttachment?>(null) }
+    val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        viewModel.addFiles(uris)
+    }
+    viewing?.let { attachment ->
+        ImageViewer(attachment, onSave = viewModel::saveAttachment, onDismiss = { viewing = null })
+    }
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
@@ -106,6 +118,8 @@ fun ChatScreen(
                     Toast.makeText(context, event.message, Toast.LENGTH_LONG).show()
                     onBack()
                 }
+                is ChatEvent.OpenFile -> runCatching { context.startActivity(event.intent) }
+                    .onFailure { snackbarHostState.showSnackbar("No app on this phone can open that file.") }
             }
         }
     }
@@ -131,6 +145,8 @@ fun ChatScreen(
                 onFormat = viewModel::format,
                 onSubmit = viewModel::submit,
                 onCancelEdit = viewModel::cancelEdit,
+                onAttach = { pickFiles.launch(arrayOf("image/*", "application/*", "text/*")) },
+                onRemoveFile = viewModel::removeFile,
             )
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -145,7 +161,7 @@ fun ChatScreen(
                     CircularProgressIndicator(Modifier.align(Alignment.Center))
                 state.error != null && state.messages.isEmpty() ->
                     ErrorView(message = state.error.orEmpty(), onRetry = viewModel::load)
-                else -> MessageList(state, viewModel)
+                else -> MessageList(state, viewModel, onViewImage = { viewing = it })
             }
         }
     }
@@ -199,7 +215,7 @@ private fun ChatHeader(conversation: ImConversation?, onOpenGroupInfo: (Long) ->
 }
 
 @Composable
-private fun MessageList(state: ChatUiState, viewModel: ChatViewModel) {
+private fun MessageList(state: ChatUiState, viewModel: ChatViewModel, onViewImage: (ImAttachment) -> Unit) {
     val rows = remember(state.messages, state.unreadAfterId) {
         chatRows(state.messages, unreadAfterId = state.unreadAfterId)
     }
@@ -269,6 +285,7 @@ private fun MessageList(state: ChatUiState, viewModel: ChatViewModel) {
                         } else {
                             null
                         },
+                        onViewImage = onViewImage,
                         seenBy = if (isGroup && conversation != null && meId != null &&
                             row.message.id != null && row.message.id == newestMine
                         ) {
@@ -330,6 +347,7 @@ private fun MessageRow(
     isGroup: Boolean,
     mine: Boolean,
     receipt: ReceiptStatus?,
+    onViewImage: (ImAttachment) -> Unit,
     seenBy: List<String>,
     viewModel: ChatViewModel,
 ) {
@@ -379,6 +397,9 @@ private fun MessageRow(
                 Bubble(
                     message = message,
                     mine = mine,
+                    onViewImage = onViewImage,
+                    onOpenFile = viewModel::openAttachment,
+                    onSaveFile = viewModel::saveAttachment,
                     modifier = Modifier.combinedClickable(
                         onClick = {},
                         onLongClick = { if (viewModel.actionsFor(message).any) menuOpen = true },
@@ -430,7 +451,14 @@ private fun MessageRow(
 }
 
 @Composable
-private fun Bubble(message: ImMessage, mine: Boolean, modifier: Modifier = Modifier) {
+private fun Bubble(
+    message: ImMessage,
+    mine: Boolean,
+    onViewImage: (ImAttachment) -> Unit,
+    onOpenFile: (ImAttachment) -> Unit,
+    onSaveFile: (ImAttachment) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val container = if (mine) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh
     val content = if (mine) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
     Surface(
@@ -440,6 +468,14 @@ private fun Bubble(message: ImMessage, mine: Boolean, modifier: Modifier = Modif
         modifier = modifier.widthIn(max = 300.dp),
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            // A deleted message has no attachments.
+            if (!message.deleted) {
+                if (message.attachments.isNotEmpty()) {
+                    AttachmentList(message.attachments, content, onViewImage, onOpenFile, onSaveFile)
+                } else if (message.pendingFiles.isNotEmpty()) {
+                    PendingFilesList(message.pendingFiles, content)
+                }
+            }
             when {
                 message.deleted -> Text(
                     "Message deleted",
@@ -568,10 +604,13 @@ private fun Composer(
     onFormat: (FormatAction) -> Unit,
     onSubmit: () -> Unit,
     onCancelEdit: () -> Unit,
+    onAttach: () -> Unit,
+    onRemoveFile: (PendingFile) -> Unit,
 ) {
     val length = state.text.text.length
     val overLimit = length > maxLength
-    val canSubmit = state.text.text.isNotBlank() && !overLimit && !state.saving
+    val hasContent = state.text.text.isNotBlank() || (state.editing == null && state.files.isNotEmpty())
+    val canSubmit = hasContent && !overLimit && !state.saving
     Surface(tonalElevation = 2.dp, modifier = Modifier.navigationBarsPadding().imePadding()) {
         Column(Modifier.fillMaxWidth()) {
             if (typing != null) {
@@ -602,10 +641,16 @@ private fun Composer(
                     }
                 }
             }
+            if (state.editing == null) ComposerFileChips(state.files, onRemoveFile)
             Row(
                 Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.Bottom,
             ) {
+                if (state.editing == null) {
+                    IconButton(onClick = onAttach) {
+                        Icon(Icons.Default.AttachFile, contentDescription = "Attach files")
+                    }
+                }
                 FormattingToolbarProvider(onFormat = onFormat) {
                     OutlinedTextField(
                         value = state.text,
