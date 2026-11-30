@@ -59,6 +59,9 @@ import com.wmt.app.ui.auth.LoginScreen
 import com.wmt.app.ui.auth.ServerSetupScreen
 import com.wmt.app.ui.dashboard.DashboardScreen
 import com.wmt.app.ui.inbox.InboxScreen
+import com.wmt.app.ui.messages.ChatScreen
+import com.wmt.app.ui.messages.MessagesScreen
+import com.wmt.app.ui.messages.NewChatScreen
 import com.wmt.app.ui.mytasks.MyTasksScreen
 import com.wmt.app.ui.profile.ProfileScreen
 import com.wmt.app.ui.projects.ProjectDetailScreen
@@ -163,6 +166,20 @@ private fun MainScaffold(
         }
     }
 
+    // Chat switched off (revoked, or the server said no on the last foreground): leave
+    // any chat screen rather than sit on one whose every call would 403.
+    androidx.compose.runtime.LaunchedEffect(state.imEnabled) {
+        if (!state.imEnabled) {
+            val route = navController.currentDestination?.route.orEmpty()
+            if (route.startsWith(MainRoutes.MESSAGES)) {
+                navController.navigate(MainRoutes.DASHBOARD) {
+                    popUpTo(navController.graph.findStartDestination().id) { inclusive = false }
+                    launchSingleTop = true
+                }
+            }
+        }
+    }
+
     Scaffold(
         // Each destination supplies its own TopAppBar, which applies the status-bar
         // inset itself. Zero the outer content insets so the top inset isn't added
@@ -194,11 +211,15 @@ private fun WmtBottomBar(navController: NavHostController, state: RootUiState) {
             containerColor = MaterialTheme.colorScheme.surface,
             tonalElevation = 0.dp,
         ) {
-            // Approvals appears only for people the server says may use it, so the bar
-            // carries four items for everyone else rather than one that would 403 on tap.
+            // Approvals and Messages appear only for people the server says may use
+            // them, so nobody gets a tab that would only 403 on tap.
             val tabs = BottomTab.entries.filter {
-                it != BottomTab.APPROVALS || state.canUseApprovals
+                (it != BottomTab.APPROVALS || state.canUseApprovals) &&
+                    (it != BottomTab.MESSAGES || state.imEnabled)
             }
+            // Six items do not fit six labels on a phone; past five, only the selected
+            // one is labelled (every icon still has its content description).
+            val showAllLabels = tabs.size <= MAX_LABELLED_TABS
             tabs.forEach { tab ->
                 val selected = currentDestination?.hierarchy?.any { it.route == tab.route } == true
                 NavigationBarItem(
@@ -217,6 +238,7 @@ private fun WmtBottomBar(navController: NavHostController, state: RootUiState) {
                             // Both halves ask something of the person: a decision to
                             // make, or a request of theirs that came back.
                             BottomTab.APPROVALS -> state.approvalCounts.total
+                            BottomTab.MESSAGES -> state.imUnread
                             else -> 0
                         }
                         if (badgeCount > 0) {
@@ -231,8 +253,10 @@ private fun WmtBottomBar(navController: NavHostController, state: RootUiState) {
                         Text(
                             tab.label,
                             style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
                         )
                     },
+                    alwaysShowLabel = showAllLabels,
                     colors = NavigationBarItemDefaults.colors(
                         selectedIconColor = MaterialTheme.colorScheme.primary,
                         selectedTextColor = MaterialTheme.colorScheme.primary,
@@ -323,6 +347,32 @@ private fun MainNavHost(
                 onOpenProfile = openProfile,
                 onNotificationClick = { target -> target?.let(onNotificationTarget) },
             )
+        }
+        composable(MainRoutes.MESSAGES) {
+            MessagesScreen(
+                currentUser = state.currentUser,
+                onOpenProfile = openProfile,
+                onOpenConversation = { navController.navigate(MainRoutes.chat(it)) },
+                onNewChat = { navController.navigate(MainRoutes.NEW_CHAT) },
+            )
+        }
+        composable(MainRoutes.NEW_CHAT) {
+            NewChatScreen(
+                onBack = { navController.popBackStack() },
+                // The picker is done once the conversation exists; Back from the chat
+                // returns to the list, not to the picker.
+                onOpenConversation = { id ->
+                    navController.navigate(MainRoutes.chat(id)) {
+                        popUpTo(MainRoutes.NEW_CHAT) { inclusive = true }
+                    }
+                },
+            )
+        }
+        composable(
+            route = MainRoutes.CHAT,
+            arguments = listOf(navArgument("conversationId") { type = NavType.LongType }),
+        ) {
+            ChatScreen(onBack = { navController.popBackStack() })
         }
         composable(MainRoutes.APPROVALS) {
             ApprovalsScreen(
@@ -472,3 +522,5 @@ private fun MainNavHost(
         }
     }
 }
+
+private const val MAX_LABELLED_TABS = 5

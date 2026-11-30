@@ -4,6 +4,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import com.wmt.app.domain.im.Presence
 import com.wmt.app.domain.model.ApprovalStatus
 import com.wmt.app.domain.model.ApprovalStepStatus
 import com.wmt.app.domain.model.ProjectStatus
@@ -94,6 +95,18 @@ fun ApprovalStepStatus.statusHue(): Color = when (this) {
     ApprovalStepStatus.REJECTED -> StatusRed
     ApprovalStepStatus.SKIPPED -> StatusGray
     ApprovalStepStatus.CANCELLED -> StatusGray
+}
+
+/**
+ * The dot a person's chat presence is shown with: online green, away amber, do not
+ * disturb red, offline grey. Solid rather than a tint -- it is a small mark on an avatar,
+ * not a label, and always carries a content description beside it.
+ */
+fun Presence.dotColor(): Color = when (this) {
+    Presence.ONLINE -> StatusGreen
+    Presence.AWAY -> StatusAmber
+    Presence.DND -> StatusRed
+    Presence.OFFLINE -> StatusGray
 }
 
 @Composable

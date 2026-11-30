@@ -1,7 +1,9 @@
 package com.wmt.app.ui.navigation
 
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.FactCheck
+import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.automirrored.outlined.FactCheck
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Folder
@@ -45,6 +47,14 @@ object MainRoutes {
     const val NOTES = "notes"
     const val NOTE = "note/{noteId}"
 
+    /** Chat. Shown only when the server says this person has instant messaging. */
+    const val MESSAGES = "messages"
+    const val NEW_CHAT = "messages-new"
+    /** Also the deep-link target `/messages/{id}`. */
+    const val CHAT = "messages/{conversationId}"
+
+    fun chat(conversationId: Long) = "messages/$conversationId"
+
     /** 0 opens a new, not yet created note. */
     fun note(noteId: Int) = "note/$noteId"
 
@@ -71,6 +81,9 @@ enum class BottomTab(
     DASHBOARD(MainRoutes.DASHBOARD, "Home", Icons.Outlined.Home, Icons.Filled.Home),
     MY_TASKS(MainRoutes.MY_TASKS, "My Tasks", Icons.Outlined.CheckCircle, Icons.Filled.CheckCircle),
     PROJECTS(MainRoutes.PROJECTS, "Projects", Icons.Outlined.FolderOpen, Icons.Filled.Folder),
+
+    /** Shown only to people the server says have instant messaging. */
+    MESSAGES(MainRoutes.MESSAGES, "Messages", Icons.AutoMirrored.Outlined.Chat, Icons.AutoMirrored.Filled.Chat),
     INBOX(MainRoutes.INBOX, "Inbox", Icons.Outlined.Notifications, Icons.Filled.Notifications),
 
     /**

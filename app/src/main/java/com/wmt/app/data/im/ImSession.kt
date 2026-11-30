@@ -80,7 +80,7 @@ class ImSession @Inject constructor(
         withTimeoutOrNull(TOKEN_WAIT_MS) {
             while (sessionManager.token.isNullOrBlank()) delay(TOKEN_POLL_MS)
         }
-        repository.refreshMe()
+        if (repository.refreshMe()) repository.refreshConversations()
     }
 
     private fun onBackground() = Unit

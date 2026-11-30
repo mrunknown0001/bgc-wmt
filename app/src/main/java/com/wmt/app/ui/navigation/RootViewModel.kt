@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.google.firebase.messaging.FirebaseMessaging
 import com.wmt.app.data.remote.RealtimeClient
 import com.wmt.app.data.remote.SessionManager
+import com.wmt.app.data.repository.ImRepository
 import com.wmt.app.fcm.InAppMessage
 import com.wmt.app.fcm.InAppNotificationBus
 import com.wmt.app.domain.model.ApprovalCounts
@@ -44,6 +45,10 @@ data class RootUiState(
      */
     val canUseApprovals: Boolean = false,
     val approvalCounts: ApprovalCounts = ApprovalCounts(),
+    /** Whether the Messages destination appears at all: the server's answer to `/api/im/me`. */
+    val imEnabled: Boolean = false,
+    /** The Messages badge, as the server last reported it. */
+    val imUnread: Int = 0,
 )
 
 @HiltViewModel
@@ -55,6 +60,7 @@ class RootViewModel @Inject constructor(
     private val approvalRepository: ApprovalRepository,
     inAppNotificationBus: InAppNotificationBus,
     private val sessionManager: SessionManager,
+    imRepository: ImRepository,
 ) : ViewModel() {
 
     val inAppMessages: kotlinx.coroutines.flow.SharedFlow<InAppMessage> = inAppNotificationBus.messages
@@ -77,6 +83,8 @@ class RootViewModel @Inject constructor(
             canUseApprovals = user?.capabilities?.canUseApprovals == true,
             approvalCounts = approvals,
         )
+    }.combine(imRepository.state) { root, im ->
+        root.copy(imEnabled = im.enabled, imUnread = if (im.enabled) im.unreadTotal else 0)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), RootUiState())
 
     /** Guards the one-off rotation for sessions predating expiry tracking. */

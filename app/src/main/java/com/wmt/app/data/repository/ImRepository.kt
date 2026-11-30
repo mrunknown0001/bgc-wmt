@@ -2,11 +2,17 @@ package com.wmt.app.data.repository
 
 import com.squareup.moshi.Moshi
 import com.wmt.app.data.remote.api.ImApi
+import com.wmt.app.data.remote.dto.ImCreateConversationRequest
 import com.wmt.app.data.remote.dto.toDomain
 import com.wmt.app.data.remote.safeApiCall
 import com.wmt.app.di.ApplicationScope
+import com.wmt.app.domain.im.ImContact
+import com.wmt.app.domain.im.ImConversation
 import com.wmt.app.domain.im.ImStoreState
 import com.wmt.app.domain.im.disabled
+import com.wmt.app.domain.im.sortConversations
+import com.wmt.app.domain.im.upsertConversation
+import com.wmt.app.domain.im.upsertConversations
 import com.wmt.app.util.AppError
 import com.wmt.app.util.Resource
 import kotlinx.coroutines.CoroutineScope
@@ -62,6 +68,93 @@ class ImRepository @Inject constructor(
         }
     }
 
+    // --- Conversation list ---------------------------------------------------
+
+    /** Page one, replacing what is held. Also corrects the badge from `unread_total`. */
+    suspend fun refreshConversations(): Resource<Unit> {
+        val result = call { api.conversations() }
+        if (result is Resource.Success) {
+            val page = result.data
+            _state.update { state ->
+                // Page one replaces the list. A conversation whose messages are held (one
+                // that is open, or was) stays even if it is past page one, so its screen
+                // keeps its header; paging further down merges it back in place.
+                val fresh = page.data.map { it.toDomain() }
+                val freshIds = fresh.map { it.id }.toSet()
+                val kept = state.conversations.filter { it.id !in freshIds && it.id in state.messages }
+                state.copy(
+                    conversations = sortConversations(fresh + kept),
+                    nextCursor = page.nextCursor,
+                    listLoaded = true,
+                    unreadTotal = page.unreadTotal,
+                )
+            }
+        }
+        return result.discard()
+    }
+
+    /** The next page, when there is one. */
+    suspend fun loadMoreConversations(): Resource<Unit> {
+        val cursor = _state.value.nextCursor ?: return Resource.Success(Unit)
+        val result = call { api.conversations(cursor) }
+        if (result is Resource.Success) {
+            val page = result.data
+            _state.update {
+                it.copy(
+                    conversations = upsertConversations(it.conversations, page.data.map { c -> c.toDomain() }),
+                    nextCursor = page.nextCursor,
+                    unreadTotal = page.unreadTotal,
+                )
+            }
+        }
+        return result.discard()
+    }
+
+    /** One conversation, fetched and stored. A 404 removes it locally. */
+    suspend fun fetchConversation(id: Long): Resource<ImConversation> {
+        val result = call { api.conversation(id) }
+        when (result) {
+            is Resource.Success -> store(result.data.toDomain())
+            is Resource.Error -> if (result.error is AppError.NotFound) forget(id)
+            is Resource.Loading -> Unit
+        }
+        return result.map { it.toDomain() }
+    }
+
+    // --- New chats ---------------------------------------------------------
+
+    suspend fun searchContacts(query: String): Resource<List<ImContact>> =
+        call { api.contacts(query.trim().ifEmpty { null }) }.map { page -> page.data.map { it.toDomain() } }
+
+    /** The one direct conversation with [userId]: created now (201) or found (200). */
+    suspend fun startDirect(userId: Long): Resource<ImConversation> =
+        call { api.createConversation(ImCreateConversationRequest(type = "direct", userId = userId)) }
+            .map { it.toDomain().also(::store) }
+
+    suspend fun createGroup(name: String, userIds: List<Long>): Resource<ImConversation> =
+        call {
+            api.createConversation(
+                ImCreateConversationRequest(type = "group", name = name.trim(), userIds = userIds),
+            )
+        }.map { it.toDomain().also(::store) }
+
+    // --- Local state -------------------------------------------------------
+
+    /** Replaces the stored copy of a conversation (or adds it). */
+    fun store(conversation: ImConversation) {
+        _state.update { it.copy(conversations = upsertConversation(it.conversations, conversation)) }
+    }
+
+    /** Drops a conversation and its messages: it is gone, or this person left it. */
+    fun forget(conversationId: Long) {
+        _state.update {
+            it.copy(
+                conversations = it.conversations.filterNot { c -> c.id == conversationId },
+                messages = it.messages - conversationId,
+            )
+        }
+    }
+
     /** Sign-out: forget everything. */
     fun clear() {
         _state.update { it.disabled() }
@@ -87,6 +180,14 @@ class ImRepository @Inject constructor(
         }
     }
 }
+
+internal fun <T, R> Resource<T>.map(transform: (T) -> R): Resource<R> = when (this) {
+    is Resource.Success -> Resource.Success(transform(data))
+    is Resource.Error -> Resource.Error(error)
+    is Resource.Loading -> Resource.Loading()
+}
+
+internal fun <T> Resource<T>.discard(): Resource<Unit> = map { }
 
 /** The one 403 that means "no chat for this person at all". */
 fun AppError.isImNotEnabled(): Boolean =
