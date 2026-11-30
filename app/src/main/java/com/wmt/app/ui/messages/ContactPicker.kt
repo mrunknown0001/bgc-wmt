@@ -21,12 +21,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.wmt.app.data.repository.ImRepository
 import com.wmt.app.domain.im.ImContact
+import com.wmt.app.domain.im.live
 import com.wmt.app.util.Resource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -49,7 +52,11 @@ data class ContactSearchState(
 class ContactSearch(private val repository: ImRepository, scope: CoroutineScope) {
     private val query = MutableStateFlow("")
     private val _state = MutableStateFlow(ContactSearchState())
-    val state: StateFlow<ContactSearchState> = _state.asStateFlow()
+
+    /** Results as they are now: presence and custom status changes since the search apply. */
+    val state: StateFlow<ContactSearchState> = combine(_state, repository.state) { search, im ->
+        search.copy(results = search.results.map { it.live(im) })
+    }.stateIn(scope, SharingStarted.Eagerly, ContactSearchState())
 
     init {
         scope.launch {

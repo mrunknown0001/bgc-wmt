@@ -24,6 +24,10 @@ data class ImStoreState(
     val messages: Map<Long, ConversationMessages> = emptyMap(),
     /** Who is typing, per conversation. See ImReceipts.kt. */
     val typing: TypingMap = emptyMap(),
+    /** Presence changes heard on the socket, by person: applied to contacts found earlier. */
+    val presence: Map<Long, Presence> = emptyMap(),
+    /** Custom status changes heard on the socket, by person (a null value means cleared). */
+    val customStatuses: Map<Long, CustomStatus?> = emptyMap(),
 ) {
     fun conversation(id: Long): ImConversation? = conversations.firstOrNull { it.id == id }
 }

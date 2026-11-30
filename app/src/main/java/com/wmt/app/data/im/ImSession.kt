@@ -9,6 +9,7 @@ import com.wmt.app.data.remote.SessionManager
 import com.wmt.app.data.repository.ImRepository
 import com.wmt.app.di.ApplicationScope
 import com.wmt.app.domain.repository.AuthRepository
+import com.wmt.app.util.NetworkMonitor
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -16,8 +17,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -25,21 +28,30 @@ import javax.inject.Singleton
  * Starts and stops chat with the app: signed in and in the foreground means live,
  * anything else means not.
  *
- * - Every time the app comes to the foreground (including the cold start and the moment
- *   after sign-in) it asks `GET /api/im/me` again, so a grant or a revoke shows up
- *   without a reinstall.
- * - Sign-out forgets everything and takes the notifications with it.
+ * - **Foreground:** `GET /api/im/me` (so a grant or a revoke shows up without a
+ *   reinstall), `GET /api/im/conversations`, connect and subscribe.
+ * - **Every reconnect, not the first connect:** reload the list and fetch everything
+ *   newer than what is held (see [ImRepository.resync]).
+ * - **Background:** unsubscribe and disconnect. Within 90 seconds the server treats the
+ *   person as not live and starts sending pushes.
+ * - **Back online:** reconnect, which counts as a reconnect.
+ * - **Sign-out or revoke:** disconnect, forget everything, clear chat notifications.
  */
 @Singleton
 class ImSession @Inject constructor(
     @ApplicationContext private val context: Context,
     private val repository: ImRepository,
+    private val realtime: ImRealtime,
     private val authRepository: AuthRepository,
     private val sessionManager: SessionManager,
+    private val networkMonitor: NetworkMonitor,
     @ApplicationScope private val scope: CoroutineScope,
 ) {
     private val foreground = MutableStateFlow(false)
     private var started = false
+
+    /** Whether the socket has connected since chat was last switched on. */
+    private val connectedBefore = AtomicBoolean(false)
 
     /** Call once, from Application.onCreate (main thread). */
     fun start() {
@@ -51,6 +63,8 @@ class ImSession @Inject constructor(
                 override fun onStop(owner: LifecycleOwner) { foreground.value = false }
             },
         )
+        repository.onDisabled { stopLive(forget = true) }
+
         scope.launch {
             var wasLoggedIn = false
             combine(authRepository.isLoggedIn.distinctUntilChanged(), foreground) { loggedIn, fg ->
@@ -72,6 +86,13 @@ class ImSession @Inject constructor(
                 }
             }
         }
+
+        // Back online after a drop: reconnect (and so resync).
+        scope.launch {
+            networkMonitor.isOnline.drop(1).collect { online ->
+                if (online && foreground.value && repository.state.value.enabled) realtime.reconnect()
+            }
+        }
     }
 
     private suspend fun onForeground() {
@@ -80,14 +101,48 @@ class ImSession @Inject constructor(
         withTimeoutOrNull(TOKEN_WAIT_MS) {
             while (sessionManager.token.isNullOrBlank()) delay(TOKEN_POLL_MS)
         }
-        if (repository.refreshMe()) repository.refreshConversations()
+        if (!repository.refreshMe()) return
+        repository.refreshConversations()
+        connect()
     }
 
-    private fun onBackground() = Unit
+    private fun connect() {
+        val me = repository.state.value.me ?: return
+        val token = sessionManager.token ?: return
+        val baseUrl = sessionManager.serverUrl ?: return
+        realtime.connect(baseUrl, token, me.id, listener)
+    }
+
+    private val listener = object : ImRealtime.Listener {
+        override fun onConnected() {
+            // The first connect follows the list load in onForeground; every later one
+            // (a dropped connection coming back, or the next foreground) catches up.
+            if (connectedBefore.getAndSet(true)) scope.launch { repository.resync() }
+        }
+
+        override fun onEvent(name: String, data: String) = repository.onSocketEvent(name, data)
+
+        override fun onAuthenticationFailure() {
+            // A 403 here means chat was revoked. Ask the server rather than assume: a
+            // revoke comes back as im_not_enabled and switches everything off.
+            scope.launch { repository.refreshMe() }
+        }
+    }
+
+    private fun onBackground() {
+        realtime.disconnect()
+    }
+
+    /** Chat switched off (revoke): no socket, nothing held. */
+    private fun stopLive(forget: Boolean) {
+        realtime.disconnect()
+        connectedBefore.set(false)
+        if (forget) cancelImNotifications(context)
+    }
 
     private fun signedOut() {
+        stopLive(forget = true)
         repository.clear()
-        cancelImNotifications(context)
     }
 
     private companion object {

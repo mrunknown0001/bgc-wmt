@@ -1,6 +1,8 @@
 package com.wmt.app.data.repository
 
+import android.util.Log
 import com.squareup.moshi.Moshi
+import com.wmt.app.data.im.ImEventParser
 import com.wmt.app.data.remote.AttachmentPartFactory
 import com.wmt.app.data.remote.ProgressRequestBody
 import com.wmt.app.data.remote.api.ImApi
@@ -12,6 +14,10 @@ import com.wmt.app.data.remote.dto.toDomain
 import com.wmt.app.data.remote.safeApiCall
 import com.wmt.app.di.ApplicationScope
 import com.wmt.app.domain.im.ConversationMessages
+import com.wmt.app.domain.im.HistoryPage
+import com.wmt.app.domain.im.ImEffect
+import com.wmt.app.domain.im.ImEvent
+import com.wmt.app.domain.im.Reduced
 import com.wmt.app.domain.im.ImContact
 import com.wmt.app.domain.im.ImConversation
 import com.wmt.app.domain.im.ImMessage
@@ -28,6 +34,8 @@ import com.wmt.app.domain.im.markedRead
 import com.wmt.app.domain.im.maxCursor
 import com.wmt.app.domain.im.mergeMessages
 import com.wmt.app.domain.im.oldestConfirmedId
+import com.wmt.app.domain.im.reduce
+import com.wmt.app.domain.im.resyncAfter
 import com.wmt.app.domain.im.sendFailureText
 import com.wmt.app.domain.im.sendWithRetry
 import com.wmt.app.domain.im.shouldSendTyping
@@ -467,6 +475,70 @@ class ImRepository @Inject constructor(
         scope.launch { call { api.typing(conversationId) } }
     }
 
+    // --- Realtime ----------------------------------------------------------
+
+    private val eventParser = ImEventParser(moshi)
+
+    /**
+     * A socket event. Parsed with the same DTOs as HTTP; an unknown or malformed one is
+     * logged and dropped, never a crash.
+     */
+    fun onSocketEvent(name: String, json: String) {
+        val event = eventParser.parse(name, json)
+        if (event == null) {
+            Log.w(TAG, "Ignored IM event $name")
+            return
+        }
+        apply(event)
+    }
+
+    /** Runs the pure reducer against the store, then the work it asked for. */
+    fun apply(event: ImEvent) {
+        if (!_state.value.enabled) return
+        var reduced: Reduced
+        while (true) {
+            val current = _state.value
+            reduced = reduce(current, event, readingConversationId, System.currentTimeMillis())
+            if (_state.compareAndSet(current, reduced.state)) break
+        }
+        reduced.effects.forEach(::run)
+    }
+
+    private fun run(effect: ImEffect) {
+        when (effect) {
+            is ImEffect.SendDelivered -> sendDelivered(effect.conversationId, effect.messageId)
+            is ImEffect.MarkRead -> markRead(effect.conversationId)
+            is ImEffect.FetchConversation -> scope.launch { fetchConversation(effect.conversationId) }
+            is ImEffect.ConversationGone ->
+                _notices.tryEmit(ImNotice.ConversationGone(effect.conversationId, effect.message))
+            is ImEffect.CancelNotification -> readListeners.forEach { runCatching { it(effect.conversationId) } }
+        }
+    }
+
+    /**
+     * After a reconnect: reload the list, then fetch everything newer than the last
+     * message held in each conversation with messages. The socket only speeds delivery
+     * up; this is what makes a dropped connection cost liveness and never a message.
+     */
+    suspend fun resync() {
+        refreshConversations()
+        val meId = _state.value.me?.id
+        for ((conversationId, held) in _state.value.messages) {
+            val after = lastConfirmedId(held.items) ?: continue
+            val fresh = resyncAfter(after) { from ->
+                call { api.messages(conversationId, after = from, limit = RESYNC_PAGE) }
+                    .map { page -> HistoryPage(page.data.map { it.toDomain() }, page.hasMore) }
+            }
+            if (fresh.isEmpty()) continue
+            putMessages(conversationId, fresh)
+            _state.update { state ->
+                fresh.fold(state) { acc, m -> acc.copy(conversations = withNewMessage(acc.conversations, m)) }
+            }
+            fresh.lastOrNull { it.sender?.id != meId && it.id != null }?.id?.let { sendDelivered(conversationId, it) }
+            if (readingConversationId == conversationId) markRead(conversationId)
+        }
+    }
+
     // --- Local state -------------------------------------------------------
 
     /** Replaces the stored copy of a conversation (or adds it). */
@@ -554,6 +626,8 @@ sealed interface ImNotice {
 
 private const val PAGE_SIZE = 30
 private const val READ_DEBOUNCE_MS = 1_000L
+private const val RESYNC_PAGE = 50
+private const val TAG = "ImRepository"
 private const val PERCENT = 100L
 
 internal fun <T, R> Resource<T>.map(transform: (T) -> R): Resource<R> = when (this) {
