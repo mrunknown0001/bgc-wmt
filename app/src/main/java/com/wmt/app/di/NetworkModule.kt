@@ -2,6 +2,7 @@ package com.wmt.app.di
 
 import com.squareup.moshi.Moshi
 import com.wmt.app.BuildConfig
+import com.wmt.app.data.remote.api.ImApi
 import com.wmt.app.data.remote.api.WmtApi
 import com.wmt.app.data.remote.interceptor.AuthInterceptor
 import com.wmt.app.data.remote.interceptor.BaseUrlInterceptor
@@ -80,4 +81,8 @@ object NetworkModule {
     @Provides
     @Singleton
     fun provideWmtApi(retrofit: Retrofit): WmtApi = retrofit.create(WmtApi::class.java)
+
+    @Provides
+    @Singleton
+    fun provideImApi(retrofit: Retrofit): ImApi = retrofit.create(ImApi::class.java)
 }

@@ -38,11 +38,16 @@ data class ProjectSummaryDto(
     @Json(name = "name") val name: String = "",
 )
 
-/** Shape of a Laravel 422 response body. */
+/**
+ * Shape of a Laravel error body: `{message, errors}` on a 422, `{message}` elsewhere, and
+ * `{message, code}` where the server names the refusal (`im_not_enabled`,
+ * `attachment_expired`).
+ */
 @JsonClass(generateAdapter = true)
 data class ValidationErrorDto(
     @Json(name = "message") val message: String? = null,
     @Json(name = "errors") val errors: Map<String, List<String>>? = null,
+    @Json(name = "code") val code: String? = null,
 )
 
 /**

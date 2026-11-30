@@ -57,6 +57,24 @@ class SafeApiCallTest {
     }
 
     @Test
+    fun `403 keeps the code the server names the refusal with`() = runTest {
+        val result = mapError(
+            403,
+            """{"message":"Instant messaging is not enabled for your account.","code":"im_not_enabled"}""",
+        )
+
+        assertEquals(AppError.Forbidden("Instant messaging is not enabled for your account.", "im_not_enabled"), result)
+    }
+
+    @Test
+    fun `404 and 410 are told apart from other failures`() = runTest {
+        assertTrue(mapError(404, """{"message":"Not found."}""") is AppError.NotFound)
+
+        val gone = mapError(410, """{"message":"This attachment has expired.","code":"attachment_expired"}""")
+        assertEquals(AppError.Gone("This attachment has expired.", "attachment_expired"), gone)
+    }
+
+    @Test
     fun `422 keeps field errors addressable and summarises with the server message`() = runTest {
         // The dependency-blocked status change arrives under errors.status.
         val result = mapError(

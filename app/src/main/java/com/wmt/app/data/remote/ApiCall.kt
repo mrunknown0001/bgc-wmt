@@ -33,7 +33,12 @@ private fun HttpException.toAppError(moshi: Moshi): AppError {
     return when (code()) {
         401 -> AppError.Unauthorized
         // A genuine "you may not do that" — never retried, and the server says why.
-        403 -> AppError.Forbidden(parsed?.message ?: "You don't have permission to do that.")
+        403 -> AppError.Forbidden(
+            detail = parsed?.message ?: "You don't have permission to do that.",
+            code = parsed?.code,
+        )
+        404 -> AppError.NotFound(parsed?.message ?: "Request failed (404)")
+        410 -> AppError.Gone(detail = parsed?.message ?: "No longer available.", code = parsed?.code)
         422 -> AppError.Validation(
             fieldErrors = parsed?.errors.orEmpty(),
             summary = parsed?.message

@@ -20,8 +20,17 @@ sealed class AppError(val message: String) {
     data object Unauthorized : AppError("Your session has expired. Please log in again.")
     data class Validation(val fieldErrors: Map<String, List<String>>, val summary: String) :
         AppError(summary)
-    /** 403 — the person genuinely may not do this; the detail is the server's own words. */
-    data class Forbidden(val detail: String) : AppError(detail)
+    /**
+     * 403 — the person genuinely may not do this; the detail is the server's own words.
+     * [code] is set when the server names the refusal, e.g. `im_not_enabled`.
+     */
+    data class Forbidden(val detail: String, val code: String? = null) : AppError(detail)
+
+    /** 404 — the thing does not exist, or this person is not allowed to know it does. */
+    data class NotFound(val detail: String) : AppError(detail)
+
+    /** 410 — it existed and is gone for good; [code] says why (`attachment_expired`). */
+    data class Gone(val detail: String, val code: String? = null) : AppError(detail)
 
     /**
      * 429 — the API throttled us. [retryAfterSeconds] is the `Retry-After` delta the

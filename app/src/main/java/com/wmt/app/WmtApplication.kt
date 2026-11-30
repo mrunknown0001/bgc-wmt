@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import coil.ImageLoader
 import coil.ImageLoaderFactory
+import com.wmt.app.data.im.ImSession
 import com.wmt.app.di.MediaClient
 import com.wmt.app.util.Constants
 import dagger.hilt.android.HiltAndroidApp
@@ -23,9 +24,14 @@ class WmtApplication : Application(), ImageLoaderFactory {
     @MediaClient
     lateinit var mediaClient: Provider<OkHttpClient>
 
+    /** Chat follows the app into and out of the foreground; see [ImSession]. */
+    @Inject
+    lateinit var imSession: ImSession
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        imSession.start()
     }
 
     /**
