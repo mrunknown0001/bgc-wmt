@@ -60,6 +60,7 @@ import com.wmt.app.ui.auth.ServerSetupScreen
 import com.wmt.app.ui.dashboard.DashboardScreen
 import com.wmt.app.ui.inbox.InboxScreen
 import com.wmt.app.ui.messages.ChatScreen
+import com.wmt.app.ui.messages.GroupInfoScreen
 import com.wmt.app.ui.messages.MessagesScreen
 import com.wmt.app.ui.messages.NewChatScreen
 import com.wmt.app.ui.mytasks.MyTasksScreen
@@ -372,7 +373,24 @@ private fun MainNavHost(
             route = MainRoutes.CHAT,
             arguments = listOf(navArgument("conversationId") { type = NavType.LongType }),
         ) {
-            ChatScreen(onBack = { navController.popBackStack() })
+            ChatScreen(
+                onBack = { navController.popBackStack() },
+                onOpenGroupInfo = { id -> navController.navigate(MainRoutes.groupInfo(id)) },
+            )
+        }
+        composable(
+            route = MainRoutes.GROUP_INFO,
+            arguments = listOf(navArgument("conversationId") { type = NavType.LongType }),
+        ) {
+            GroupInfoScreen(
+                onBack = { navController.popBackStack() },
+                // Out of the group: back to the list, past the chat that no longer exists.
+                onLeft = {
+                    if (!navController.popBackStack(MainRoutes.MESSAGES, inclusive = false)) {
+                        navController.navigate(MainRoutes.MESSAGES) { launchSingleTop = true }
+                    }
+                },
+            )
         }
         composable(MainRoutes.APPROVALS) {
             ApprovalsScreen(

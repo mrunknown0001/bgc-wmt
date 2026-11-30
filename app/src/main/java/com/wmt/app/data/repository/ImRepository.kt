@@ -6,11 +6,16 @@ import com.wmt.app.data.im.ImEventParser
 import com.wmt.app.data.remote.AttachmentPartFactory
 import com.wmt.app.data.remote.ProgressRequestBody
 import com.wmt.app.data.remote.api.ImApi
+import com.wmt.app.data.remote.dto.ImAddMembersRequest
+import com.wmt.app.data.remote.dto.ImConversationDto
 import com.wmt.app.data.remote.dto.ImCreateConversationRequest
 import com.wmt.app.data.remote.dto.ImCustomStatusRequest
 import com.wmt.app.data.remote.dto.ImEditMessageRequest
 import com.wmt.app.data.remote.dto.ImReceiptDto
 import com.wmt.app.data.remote.dto.ImReceiptRequest
+import com.wmt.app.data.remote.dto.ImRenameRequest
+import com.wmt.app.data.remote.dto.ImRoleRequest
+import com.wmt.app.data.remote.dto.ImSuccessDto
 import com.wmt.app.data.remote.dto.ImStatusRequest
 import com.wmt.app.data.remote.dto.toDomain
 import com.wmt.app.data.remote.safeApiCall
@@ -24,6 +29,7 @@ import com.wmt.app.domain.im.ImContact
 import com.wmt.app.domain.im.ImConversation
 import com.wmt.app.domain.im.ImMessage
 import com.wmt.app.domain.im.ImMessageType
+import com.wmt.app.domain.im.ImRole
 import com.wmt.app.domain.im.ImSender
 import com.wmt.app.domain.im.ImStoreState
 import com.wmt.app.domain.im.PendingFile
@@ -72,6 +78,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
+import javax.inject.Provider
 import javax.inject.Singleton
 
 /**
@@ -85,7 +92,8 @@ import javax.inject.Singleton
 class ImRepository @Inject constructor(
     private val api: ImApi,
     private val moshi: Moshi,
-    private val partFactory: AttachmentPartFactory,
+    /** A provider so the store can be built (and tested) without touching Android. */
+    private val partFactory: Provider<AttachmentPartFactory>,
     @ApplicationScope private val scope: CoroutineScope,
 ) {
     private val _state = MutableStateFlow(ImStoreState())
@@ -308,7 +316,7 @@ class ImRepository @Inject constructor(
         val uuid = requireNotNull(message.clientUuid)
         // Parts are built afresh for every attempt: a streamed file can be read once.
         val parts = withContext(Dispatchers.IO) {
-            message.pendingFiles.mapNotNull { partFactory.filePart(it.uri, AttachmentPartFactory.ATTACHMENTS_FIELD) }
+            message.pendingFiles.mapNotNull { partFactory.get().filePart(it.uri, AttachmentPartFactory.ATTACHMENTS_FIELD) }
         }
         api.sendMessage(
             conversationId = message.conversationId,
@@ -480,6 +488,86 @@ class ImRepository @Inject constructor(
         if (!shouldSendTyping(typingSentAt[conversationId], now)) return
         typingSentAt[conversationId] = now
         scope.launch { call { api.typing(conversationId) } }
+    }
+
+    // --- Group info and membership ------------------------------------------
+    // Every call that returns the conversation replaces the stored copy with it. Admin
+    // rights are the server's `can_manage`; the phone never works them out itself.
+
+    suspend fun renameGroup(conversationId: Long, name: String): Resource<Unit> =
+        conversationCall(conversationId) { api.renameConversation(conversationId, ImRenameRequest(name.trim())) }
+
+    /** Set or replace the group picture; the server crops it to a square. */
+    suspend fun setGroupAvatar(conversationId: Long, uri: String): Resource<Unit> =
+        conversationCall(conversationId) {
+            val part = withContext(Dispatchers.IO) { partFactory.get().filePart(uri, AVATAR_FIELD) }
+                ?: throw IllegalStateException("That picture could not be read.")
+            api.setGroupAvatar(conversationId, part)
+        }
+
+    suspend fun removeGroupAvatar(conversationId: Long): Resource<Unit> =
+        conversationCall(conversationId) { api.removeGroupAvatar(conversationId) }
+
+    suspend fun addMembers(conversationId: Long, userIds: List<Long>): Resource<Unit> =
+        conversationCall(conversationId) { api.addMembers(conversationId, ImAddMembersRequest(userIds)) }
+
+    suspend fun setMemberRole(conversationId: Long, userId: Long, role: ImRole): Resource<Unit> =
+        conversationCall(conversationId) {
+            api.setMemberRole(conversationId, userId, ImRoleRequest(if (role == ImRole.ADMIN) "admin" else "member"))
+        }
+
+    /**
+     * Remove someone from the group. For anyone else the server answers with the
+     * conversation; for me it answers `{ success: true }`, and the conversation goes.
+     *
+     * @return true when I was the one removed.
+     */
+    suspend fun removeMember(conversationId: Long, userId: Long): Resource<Boolean> {
+        val result = call { api.removeMember(conversationId, userId).use { it.string() } }
+        return when (result) {
+            is Resource.Success -> {
+                val body = result.data
+                val removedMe = runCatching { successAdapter.fromJson(body)?.success == true }.getOrDefault(false)
+                if (removedMe) {
+                    forget(conversationId)
+                } else {
+                    runCatching { conversationAdapter.fromJson(body) }.getOrNull()?.let { store(it.toDomain()) }
+                }
+                Resource.Success(removedMe)
+            }
+            is Resource.Error -> {
+                onConversationError(conversationId, result.error)
+                Resource.Error(result.error)
+            }
+            is Resource.Loading -> Resource.Loading()
+        }
+    }
+
+    /** Leave the group. If I was the last admin, the server promotes someone. */
+    suspend fun leave(conversationId: Long): Resource<Unit> {
+        val result = call { api.leave(conversationId) }
+        when (result) {
+            is Resource.Success -> forget(conversationId)
+            is Resource.Error -> onConversationError(conversationId, result.error)
+            is Resource.Loading -> Unit
+        }
+        return result.discard()
+    }
+
+    private val successAdapter = moshi.adapter(ImSuccessDto::class.java)
+    private val conversationAdapter = moshi.adapter(ImConversationDto::class.java)
+
+    private suspend fun conversationCall(
+        conversationId: Long,
+        block: suspend () -> ImConversationDto,
+    ): Resource<Unit> {
+        val result = call(block)
+        when (result) {
+            is Resource.Success -> store(result.data.toDomain())
+            is Resource.Error -> onConversationError(conversationId, result.error)
+            is Resource.Loading -> Unit
+        }
+        return result.discard()
     }
 
     // --- Presence, heartbeat and custom status ------------------------------
@@ -693,6 +781,7 @@ sealed interface ImNotice {
 }
 
 private const val PAGE_SIZE = 30
+private const val AVATAR_FIELD = "avatar"
 private const val READ_DEBOUNCE_MS = 1_000L
 private const val RESYNC_PAGE = 50
 private const val TAG = "ImRepository"

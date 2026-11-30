@@ -55,6 +55,10 @@ object MainRoutes {
 
     fun chat(conversationId: Long) = "messages/$conversationId"
 
+    const val GROUP_INFO = "messages/{conversationId}/info"
+
+    fun groupInfo(conversationId: Long) = "messages/$conversationId/info"
+
     /** 0 opens a new, not yet created note. */
     fun note(noteId: Int) = "note/$noteId"
 

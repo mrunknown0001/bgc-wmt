@@ -67,8 +67,10 @@ fun PersonAvatar(
 @Composable
 fun ConversationAvatar(conversation: ImConversation, modifier: Modifier = Modifier, size: Dp = 48.dp) {
     if (conversation.isGroup) {
+        val picture = (avatarContent(conversation.name, conversation.avatarUrl) as? AvatarContent.Picture)?.url
         UserAvatar(
-            user = summaryOf(conversation.id, conversation.name, conversation.avatarUrl),
+            // No url: UserAvatar draws the initials of the group name.
+            user = summaryOf(conversation.id, conversation.name, picture),
             size = size,
             modifier = modifier,
         )
