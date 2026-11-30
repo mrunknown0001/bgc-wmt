@@ -185,4 +185,19 @@ class MessageMergeTest {
         }
         assertEquals(listOf("day", "1*", "2", "3*", "4*", "day", "5*"), shape)
     }
+
+    @Test
+    fun `a pending message dated before the last day does not repeat a separator`() {
+        val rows = chatRows(
+            listOf(
+                message(id = 1, senderId = BEN, createdAt = T0),
+                message(id = 2, senderId = BEN, createdAt = T0.plusSeconds(86_400)),
+                message(id = null, clientUuid = "p", senderId = ME, createdAt = T0.plusSeconds(60), localSeq = 1),
+            ),
+            ZoneId.of("UTC"),
+        )
+        val days = rows.filterIsInstance<ChatRow.Day>()
+        assertEquals(2, days.size)
+        assertEquals(rows.size, rows.map { it.key }.toSet().size)
+    }
 }

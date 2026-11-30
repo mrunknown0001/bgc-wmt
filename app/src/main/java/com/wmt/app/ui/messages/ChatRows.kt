@@ -46,7 +46,10 @@ fun chatRows(
     var dividerPlaced = unreadAfterId == null
     for (message in messages) {
         val day = message.createdAt?.atZone(zone)?.toLocalDate()
-        val newDay = day != null && day != lastDay
+        // Days only move forward. A pending message stamped by a phone whose clock is
+        // behind can look older than the last confirmed one; it joins the current day
+        // rather than repeating an earlier separator (whose key would then clash).
+        val newDay = day != null && (lastDay == null || day.isAfter(lastDay))
         if (day != null && newDay) {
             rows += ChatRow.Day(day)
             lastDay = day
