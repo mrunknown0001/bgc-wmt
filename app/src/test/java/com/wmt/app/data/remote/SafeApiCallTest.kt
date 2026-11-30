@@ -68,7 +68,10 @@ class SafeApiCallTest {
 
     @Test
     fun `404 and 410 are told apart from other failures`() = runTest {
-        assertTrue(mapError(404, """{"message":"Not found."}""") is AppError.NotFound)
+        // Whatever the server wrote, a 404 reads the same plain way.
+        val missing = mapError(404, """{"message":"No query results for model [App\\Models\\Task] 12"}""")
+        assertTrue(missing is AppError.NotFound)
+        assertEquals("Record not found or deleted. Please report this to your administrator.", missing.message)
 
         val gone = mapError(410, """{"message":"This attachment has expired.","code":"attachment_expired"}""")
         assertEquals(AppError.Gone("This attachment has expired.", "attachment_expired"), gone)

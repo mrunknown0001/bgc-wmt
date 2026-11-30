@@ -17,6 +17,11 @@ sealed interface Resource<out T> {
 
 /** Domain-level classification of failures, mapped from HTTP/IO errors. */
 sealed class AppError(val message: String) {
+    companion object {
+        /** What every "not found" says, whatever the server wrote. */
+        const val NOT_FOUND_MESSAGE = "Record not found or deleted. Please report this to your administrator."
+    }
+
     data object Unauthorized : AppError("Your session has expired. Please log in again.")
     data class Validation(val fieldErrors: Map<String, List<String>>, val summary: String) :
         AppError(summary)
@@ -26,8 +31,11 @@ sealed class AppError(val message: String) {
      */
     data class Forbidden(val detail: String, val code: String? = null) : AppError(detail)
 
-    /** 404 — the thing does not exist, or this person is not allowed to know it does. */
-    data class NotFound(val detail: String) : AppError(detail)
+    /**
+     * 404 — the thing does not exist, or this person is not allowed to know it does.
+     * Always the same plain words: see [NOT_FOUND_MESSAGE].
+     */
+    data class NotFound(val detail: String = NOT_FOUND_MESSAGE) : AppError(detail)
 
     /** 410 — it existed and is gone for good; [code] says why (`attachment_expired`). */
     data class Gone(val detail: String, val code: String? = null) : AppError(detail)

@@ -37,7 +37,9 @@ private fun HttpException.toAppError(moshi: Moshi): AppError {
             detail = parsed?.message ?: "You don't have permission to do that.",
             code = parsed?.code,
         )
-        404 -> AppError.NotFound(parsed?.message ?: "Request failed (404)")
+        // The server's own 404 text names models and ids ("No query results for model
+        // [App\Models\Task] 12"), which means nothing to the person holding the phone.
+        404 -> AppError.NotFound(AppError.NOT_FOUND_MESSAGE)
         410 -> AppError.Gone(detail = parsed?.message ?: "No longer available.", code = parsed?.code)
         422 -> AppError.Validation(
             fieldErrors = parsed?.errors.orEmpty(),
