@@ -27,6 +27,7 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -143,6 +144,10 @@ private fun MainScaffold(
                 }
             NotificationTarget.ApprovalQueue ->
                 openTab(if (canUseApprovals) MainRoutes.APPROVALS else MainRoutes.INBOX)
+            // Chat taps open the conversation, never the Notifications inbox. On a cold
+            // start chat may not be confirmed yet; the chat screen asks the server itself.
+            is NotificationTarget.Conversation ->
+                navController.navigate(MainRoutes.chat(target.conversationId)) { launchSingleTop = true }
         }
     }
 
@@ -168,9 +173,14 @@ private fun MainScaffold(
     }
 
     // Chat switched off (revoked, or the server said no on the last foreground): leave
-    // any chat screen rather than sit on one whose every call would 403.
+    // any chat screen rather than sit on one whose every call would 403. Only on the
+    // change from on to off: at a cold start it is off until the server answers, and a
+    // notification tap may already have opened a conversation.
+    var imWasEnabled by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(state.imEnabled) {
-        if (!state.imEnabled) {
+        val switchedOff = imWasEnabled && !state.imEnabled
+        imWasEnabled = state.imEnabled
+        if (switchedOff) {
             val route = navController.currentDestination?.route.orEmpty()
             if (route.startsWith(MainRoutes.MESSAGES)) {
                 navController.navigate(MainRoutes.DASHBOARD) {

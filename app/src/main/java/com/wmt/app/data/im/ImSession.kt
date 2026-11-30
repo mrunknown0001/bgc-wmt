@@ -8,6 +8,7 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.wmt.app.data.remote.SessionManager
 import com.wmt.app.data.repository.ImRepository
 import com.wmt.app.di.ApplicationScope
+import com.wmt.app.fcm.ImNotifications
 import com.wmt.app.domain.im.LifecycleSignal
 import com.wmt.app.domain.im.Liveness
 import com.wmt.app.domain.im.beatsUntilNext
@@ -51,10 +52,14 @@ class ImSession @Inject constructor(
     private val authRepository: AuthRepository,
     private val sessionManager: SessionManager,
     private val networkMonitor: NetworkMonitor,
+    private val imNotifications: ImNotifications,
     @ApplicationScope private val scope: CoroutineScope,
 ) {
     private val foreground = MutableStateFlow(false)
     private var started = false
+
+    /** Whether the app is in the foreground now. */
+    val isForeground: Boolean get() = foreground.value
 
     /** Whether the socket has connected since chat was last switched on. */
     private val connectedBefore = AtomicBoolean(false)
@@ -104,6 +109,9 @@ class ImSession @Inject constructor(
                 override fun onStop(owner: LifecycleOwner) { foreground.value = false }
             },
         )
+        imNotifications.createChannel()
+        // Read here or on another device: that conversation's notification goes.
+        repository.onConversationRead(imNotifications::cancel)
         repository.onDisabled {
             signal(LifecycleSignal.DISABLED)
             stopLive(forget = true)

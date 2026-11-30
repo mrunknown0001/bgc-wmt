@@ -84,5 +84,6 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_APPROVAL_PROJECT_ID = "approval_project_id"
         const val EXTRA_APPROVAL_REQUEST_ID = "approval_item_id"
         const val EXTRA_NOTIFICATION_ID = "notification_id"
+        const val EXTRA_CONVERSATION_ID = "conversation_id"
     }
 }

@@ -33,6 +33,8 @@ data class PushPayload(
             "approval_request_id",
             "item_id",
             "request_id",
+            "conversation_id",
+            "url",
         )
 
         fun from(
@@ -49,6 +51,7 @@ data class PushPayload(
 
         /** Where the ids in [data] point, if anywhere. */
         fun targetOf(data: Map<String, String>): NotificationTarget? {
+            ImPush.from(data)?.let { return NotificationTarget.Conversation(it.conversationId) }
             val type = data["type"]?.takeIf { it.isNotBlank() }
             val approval = NotificationTarget.isApprovalType(type)
             return NotificationTarget.resolve(

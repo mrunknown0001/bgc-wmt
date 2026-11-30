@@ -24,6 +24,9 @@ sealed interface NotificationTarget {
      */
     data object ApprovalQueue : NotificationTarget
 
+    /** A chat conversation: an `im_message` push, or the `/messages/{id}` link. */
+    data class Conversation(val conversationId: Long) : NotificationTarget
+
     companion object {
         /** The server's approval notification types are all `approval_*`. */
         fun isApprovalType(type: String?): Boolean = type?.startsWith("approval") == true

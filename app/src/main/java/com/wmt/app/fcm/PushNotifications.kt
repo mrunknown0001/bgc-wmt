@@ -44,6 +44,9 @@ internal fun tapIntent(context: Context, push: PushPayload): Intent =
                 putExtra(MainActivity.EXTRA_APPROVAL_PROJECT_ID, target.projectId)
                 putExtra(MainActivity.EXTRA_APPROVAL_REQUEST_ID, target.requestId)
             }
+            // As a string, the way FCM hands its own data to the launch intent.
+            is NotificationTarget.Conversation ->
+                putExtra(MainActivity.EXTRA_CONVERSATION_ID, target.conversationId.toString())
             // The type alone already lands on the queue; nothing more to carry.
             NotificationTarget.ApprovalQueue, null -> Unit
         }

@@ -438,10 +438,13 @@ class ImRepository @Inject constructor(
 
     /** A message from someone else reached this device. Fire and forget. */
     fun sendDelivered(conversationId: Long, messageId: Long) {
-        scope.launch {
-            val result = call { api.delivered(conversationId, ImReceiptRequest(messageId)) }
-            if (result is Resource.Success) applyMyCursors(result.data)
-        }
+        scope.launch { deliveredNow(conversationId, messageId) }
+    }
+
+    /** The same, awaited: a push may have started the process just for this. */
+    suspend fun deliveredNow(conversationId: Long, messageId: Long) {
+        val result = call { api.delivered(conversationId, ImReceiptRequest(messageId)) }
+        if (result is Resource.Success) applyMyCursors(result.data)
     }
 
     private val readJobs = ConcurrentHashMap<Long, Job>()

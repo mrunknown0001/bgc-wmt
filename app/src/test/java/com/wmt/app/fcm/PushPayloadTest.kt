@@ -176,6 +176,9 @@ class PushPayloadTest {
             "approval_request_id" to "88",
             "item_id" to "88",
             "request_id" to "88",
+            // Chat pushes: the conversation, or the /messages/{id} link.
+            "conversation_id" to "14",
+            "url" to "/messages/14",
         )
 
         assertEquals(routed.keys, PushPayload.TARGET_KEYS.toSet())
