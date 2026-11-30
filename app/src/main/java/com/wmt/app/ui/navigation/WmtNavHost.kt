@@ -228,18 +228,27 @@ private fun WmtBottomBar(navController: NavHostController, state: RootUiState) {
                 (it != BottomTab.APPROVALS || state.canUseApprovals) &&
                     (it != BottomTab.MESSAGES || state.imEnabled)
             }
-            // Six items do not fit six labels on a phone; past five, only the selected
-            // one is labelled (every icon still has its content description).
-            val showAllLabels = tabs.size <= MAX_LABELLED_TABS
+            val tabRoutes = tabs.map { it.route }.toSet()
+            // Icons only: each screen names itself in its top bar. Every icon keeps its
+            // content description for screen readers.
             tabs.forEach { tab ->
                 val selected = currentDestination?.hierarchy?.any { it.route == tab.route } == true
                 NavigationBarItem(
                     selected = selected,
                     onClick = {
-                        navController.navigate(tab.route) {
-                            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-                            launchSingleTop = true
-                            restoreState = true
+                        val backStack = navController.currentBackStack.value.map { it.destination.route }
+                        when (val click = tabClick(backStack, tabRoutes, tab.route)) {
+                            TabClick.BackToRoot -> navController.popBackStack(tab.route, inclusive = false)
+                            is TabClick.SwitchTo -> {
+                                if (click.dropProfileFirst) {
+                                    navController.popBackStack(MainRoutes.PROFILE, inclusive = true)
+                                }
+                                navController.navigate(tab.route) {
+                                    popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                    launchSingleTop = true
+                                    restoreState = true
+                                }
+                            }
                         }
                     },
                     icon = {
@@ -260,14 +269,8 @@ private fun WmtBottomBar(navController: NavHostController, state: RootUiState) {
                             Icon(icon, contentDescription = tab.label)
                         }
                     },
-                    label = {
-                        Text(
-                            tab.label,
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                        )
-                    },
-                    alwaysShowLabel = showAllLabels,
+                    label = null,
+                    alwaysShowLabel = false,
                     colors = NavigationBarItemDefaults.colors(
                         selectedIconColor = MaterialTheme.colorScheme.primary,
                         selectedTextColor = MaterialTheme.colorScheme.primary,
@@ -550,5 +553,3 @@ private fun MainNavHost(
         }
     }
 }
-
-private const val MAX_LABELLED_TABS = 5
