@@ -1,25 +1,52 @@
 package com.wmt.app.data.repository
 
 import com.squareup.moshi.Moshi
+import com.wmt.app.data.remote.AttachmentPartFactory
+import com.wmt.app.data.remote.ProgressRequestBody
 import com.wmt.app.data.remote.api.ImApi
 import com.wmt.app.data.remote.dto.ImCreateConversationRequest
+import com.wmt.app.data.remote.dto.ImEditMessageRequest
 import com.wmt.app.data.remote.dto.toDomain
 import com.wmt.app.data.remote.safeApiCall
 import com.wmt.app.di.ApplicationScope
+import com.wmt.app.domain.im.ConversationMessages
 import com.wmt.app.domain.im.ImContact
 import com.wmt.app.domain.im.ImConversation
+import com.wmt.app.domain.im.ImMessage
+import com.wmt.app.domain.im.ImMessageType
+import com.wmt.app.domain.im.ImSender
 import com.wmt.app.domain.im.ImStoreState
+import com.wmt.app.domain.im.PendingFile
+import com.wmt.app.domain.im.SendState
+import com.wmt.app.domain.im.asDeleted
 import com.wmt.app.domain.im.disabled
+import com.wmt.app.domain.im.forRetry
+import com.wmt.app.domain.im.mergeMessages
+import com.wmt.app.domain.im.oldestConfirmedId
+import com.wmt.app.domain.im.sendFailureText
+import com.wmt.app.domain.im.sendWithRetry
 import com.wmt.app.domain.im.sortConversations
 import com.wmt.app.domain.im.upsertConversation
 import com.wmt.app.domain.im.upsertConversations
+import com.wmt.app.domain.im.withNewMessage
 import com.wmt.app.util.AppError
 import com.wmt.app.util.Resource
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.MultipartBody
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -34,10 +61,19 @@ import javax.inject.Singleton
 class ImRepository @Inject constructor(
     private val api: ImApi,
     private val moshi: Moshi,
+    private val partFactory: AttachmentPartFactory,
     @ApplicationScope private val scope: CoroutineScope,
 ) {
     private val _state = MutableStateFlow(ImStoreState())
     val state: StateFlow<ImStoreState> = _state.asStateFlow()
+
+    private val _notices = MutableSharedFlow<ImNotice>(extraBufferCapacity = 16)
+
+    /** One-off things an open screen must react to, such as its conversation vanishing. */
+    val notices: SharedFlow<ImNotice> = _notices.asSharedFlow()
+
+    /** Orders pending messages among themselves. */
+    private val localSeq = AtomicLong(0)
 
     /** Listeners told when IM switches off, so the socket and heartbeat stop with it. */
     private val disableListeners = mutableListOf<() -> Unit>()
@@ -115,7 +151,7 @@ class ImRepository @Inject constructor(
         val result = call { api.conversation(id) }
         when (result) {
             is Resource.Success -> store(result.data.toDomain())
-            is Resource.Error -> if (result.error is AppError.NotFound) forget(id)
+            is Resource.Error -> onConversationError(id, result.error)
             is Resource.Loading -> Unit
         }
         return result.map { it.toDomain() }
@@ -138,6 +174,196 @@ class ImRepository @Inject constructor(
             )
         }.map { it.toDomain().also(::store) }
 
+    // --- Messages ----------------------------------------------------------
+
+    /** The newest page. Merged, so pending messages and socket arrivals survive it. */
+    suspend fun loadLatest(conversationId: Long): Resource<Unit> {
+        val result = call { api.messages(conversationId, limit = PAGE_SIZE) }
+        when (result) {
+            is Resource.Success -> {
+                val page = result.data
+                putMessages(conversationId, page.data.map { it.toDomain() }) { held ->
+                    // Only the first load decides whether older pages exist; a later load of
+                    // the newest page says nothing about what lies beyond what is held.
+                    if (held == null) page.hasMore else held.hasOlder
+                }
+            }
+            is Resource.Error -> onConversationError(conversationId, result.error)
+            is Resource.Loading -> Unit
+        }
+        return result.discard()
+    }
+
+    /** The page before the oldest message held. */
+    suspend fun loadOlder(conversationId: Long): Resource<Unit> {
+        val held = _state.value.messages[conversationId] ?: return loadLatest(conversationId)
+        val oldest = oldestConfirmedId(held.items)
+        if (!held.hasOlder || oldest == null) return Resource.Success(Unit)
+        val result = call { api.messages(conversationId, before = oldest, limit = PAGE_SIZE) }
+        when (result) {
+            is Resource.Success -> putMessages(conversationId, result.data.data.map { it.toDomain() }) {
+                result.data.hasMore
+            }
+            is Resource.Error -> onConversationError(conversationId, result.error)
+            is Resource.Loading -> Unit
+        }
+        return result.discard()
+    }
+
+    /**
+     * Queues a message and sends it. It shows at once as pending; the send carries on
+     * even if the screen closes. [body] is sent as typed, markers included.
+     */
+    fun send(conversationId: Long, body: String, files: List<PendingFile> = emptyList()) {
+        val me = _state.value.me ?: return
+        if (body.isBlank() && files.isEmpty()) return
+        val message = ImMessage(
+            id = null,
+            conversationId = conversationId,
+            // Made once, here. Every retry sends this same one.
+            clientUuid = UUID.randomUUID().toString(),
+            type = ImMessageType.TEXT,
+            sender = ImSender(me.id, me.name, null),
+            body = body.takeIf { it.isNotBlank() },
+            edited = false,
+            deleted = false,
+            createdAt = Instant.now(),
+            attachments = emptyList(),
+            canEdit = false,
+            canDelete = false,
+            localSeq = localSeq.incrementAndGet(),
+            sendState = SendState.PENDING,
+            pendingFiles = files,
+            uploadProgress = if (files.isEmpty()) null else 0f,
+        )
+        putMessages(conversationId, listOf(message))
+        scope.launch { deliver(message) }
+    }
+
+    /** Retry a failed message: the same client_uuid, so it cannot arrive twice. */
+    fun retry(conversationId: Long, clientUuid: String) {
+        val failed = findPending(conversationId, clientUuid)
+            ?.takeIf { it.sendState == SendState.FAILED } ?: return
+        val again = failed.forRetry().copy(uploadProgress = if (failed.pendingFiles.isEmpty()) null else 0f)
+        replacePending(conversationId, clientUuid) { again }
+        scope.launch { deliver(again) }
+    }
+
+    /** Discard a failed message: it never reached the server, so it only leaves this list. */
+    fun discard(conversationId: Long, clientUuid: String) {
+        updateMessages(conversationId) { items ->
+            items.filterNot { it.clientUuid == clientUuid && !it.isConfirmed }
+        }
+    }
+
+    private suspend fun deliver(message: ImMessage) {
+        val conversationId = message.conversationId
+        val uuid = message.clientUuid ?: return
+        when (val result = sendWithRetry(sleep = { delay(it) }) { post(message) }) {
+            is Resource.Success -> onMessageConfirmed(result.data)
+            is Resource.Error -> {
+                if (result.error is AppError.NotFound) {
+                    onConversationError(conversationId, result.error)
+                    return
+                }
+                replacePending(conversationId, uuid) {
+                    it.copy(sendState = SendState.FAILED, error = sendFailureText(result.error), uploadProgress = null)
+                }
+            }
+            is Resource.Loading -> Unit
+        }
+    }
+
+    /** 201 (new) and 200 (that client_uuid was already sent) both land here. */
+    private fun onMessageConfirmed(message: ImMessage) {
+        putMessages(message.conversationId, listOf(message))
+        _state.update { it.copy(conversations = withNewMessage(it.conversations, message)) }
+    }
+
+    private suspend fun post(message: ImMessage): Resource<ImMessage> = call {
+        val uuid = requireNotNull(message.clientUuid)
+        // Parts are built afresh for every attempt: a streamed file can be read once.
+        val parts = withContext(Dispatchers.IO) {
+            message.pendingFiles.mapNotNull { partFactory.filePart(it.uri, AttachmentPartFactory.ATTACHMENTS_FIELD) }
+        }
+        api.sendMessage(
+            conversationId = message.conversationId,
+            clientUuid = AttachmentPartFactory.textPart(uuid),
+            body = message.body?.let { AttachmentPartFactory.textPart(it) },
+            attachments = withProgress(message.conversationId, uuid, parts),
+        ).toDomain()
+    }
+
+    /** Wraps each file part so the pending bubble can show how far the upload has got. */
+    private fun withProgress(
+        conversationId: Long,
+        clientUuid: String,
+        parts: List<MultipartBody.Part>,
+    ): List<MultipartBody.Part> {
+        if (parts.isEmpty()) return parts
+        val total = parts.sumOf { it.body.contentLength().coerceAtLeast(0) }.coerceAtLeast(1)
+        val written = AtomicLong(0)
+        val lastPercent = AtomicLong(-1)
+        return parts.map { part ->
+            MultipartBody.Part.create(
+                part.headers,
+                ProgressRequestBody(part.body) { bytes ->
+                    val percent = (written.addAndGet(bytes) * PERCENT / total).coerceAtMost(PERCENT)
+                    if (lastPercent.getAndSet(percent) != percent) {
+                        replacePending(conversationId, clientUuid) { it.copy(uploadProgress = percent / PERCENT.toFloat()) }
+                    }
+                },
+            )
+        }
+    }
+
+    /**
+     * Edit one of my messages. The server decides again: after the window it answers
+     * 403 with its own message, which the caller shows; the text stays as it was.
+     */
+    suspend fun edit(conversationId: Long, messageId: Long, body: String): Resource<Unit> {
+        val result = call { api.editMessage(messageId, ImEditMessageRequest(body)) }
+        when (result) {
+            is Resource.Success -> replaceConfirmed(conversationId, result.data.toDomain())
+            is Resource.Error -> onConversationError(conversationId, result.error)
+            is Resource.Loading -> Unit
+        }
+        return result.discard()
+    }
+
+    /** Delete for everyone. */
+    suspend fun delete(conversationId: Long, messageId: Long): Resource<Unit> {
+        val result = call { api.deleteMessage(messageId) }
+        when (result) {
+            is Resource.Success -> replaceConfirmed(conversationId, result.data.toDomain().asDeleted())
+            is Resource.Error -> onConversationError(conversationId, result.error)
+            is Resource.Loading -> Unit
+        }
+        return result.discard()
+    }
+
+    /** An edit or a delete: the copy held by id is replaced, and the preview follows. */
+    private fun replaceConfirmed(conversationId: Long, message: ImMessage) {
+        putMessages(conversationId, listOf(message))
+        _state.update { state ->
+            state.copy(
+                conversations = state.conversations.map { c ->
+                    if (c.id == conversationId && c.lastMessage?.id == message.id) c.copy(lastMessage = message) else c
+                },
+            )
+        }
+    }
+
+    /**
+     * A 404 on a conversation means it does not exist or I am not in it: drop it, and
+     * tell any open screen so it can close. Other errors are the caller's to show.
+     */
+    private fun onConversationError(conversationId: Long, error: AppError) {
+        if (error !is AppError.NotFound) return
+        forget(conversationId)
+        _notices.tryEmit(ImNotice.ConversationGone(conversationId, "This conversation is no longer available"))
+    }
+
     // --- Local state -------------------------------------------------------
 
     /** Replaces the stored copy of a conversation (or adds it). */
@@ -152,6 +378,39 @@ class ImRepository @Inject constructor(
                 conversations = it.conversations.filterNot { c -> c.id == conversationId },
                 messages = it.messages - conversationId,
             )
+        }
+    }
+
+    /** Merges [incoming] into a conversation's messages. */
+    private fun putMessages(
+        conversationId: Long,
+        incoming: List<ImMessage>,
+        hasOlder: (ConversationMessages?) -> Boolean = { it?.hasOlder ?: true },
+    ) {
+        _state.update { state ->
+            val held = state.messages[conversationId]
+            val merged = ConversationMessages(
+                items = mergeMessages(held?.items.orEmpty(), incoming),
+                hasOlder = hasOlder(held),
+            )
+            state.copy(messages = state.messages + (conversationId to merged))
+        }
+    }
+
+    private fun updateMessages(conversationId: Long, transform: (List<ImMessage>) -> List<ImMessage>) {
+        _state.update { state ->
+            val held = state.messages[conversationId] ?: return@update state
+            state.copy(messages = state.messages + (conversationId to held.copy(items = transform(held.items))))
+        }
+    }
+
+    private fun findPending(conversationId: Long, clientUuid: String): ImMessage? =
+        _state.value.messages[conversationId]?.items?.firstOrNull { it.clientUuid == clientUuid && !it.isConfirmed }
+
+    /** Changes a pending message, unless the server's copy has replaced it meanwhile. */
+    private fun replacePending(conversationId: Long, clientUuid: String, transform: (ImMessage) -> ImMessage) {
+        updateMessages(conversationId) { items ->
+            items.map { if (it.clientUuid == clientUuid && !it.isConfirmed) transform(it) else it }
         }
     }
 
@@ -180,6 +439,15 @@ class ImRepository @Inject constructor(
         }
     }
 }
+
+/** Something an open screen must react to. */
+sealed interface ImNotice {
+    /** The conversation was removed, or I left it, or it no longer exists for me. */
+    data class ConversationGone(val conversationId: Long, val message: String) : ImNotice
+}
+
+private const val PAGE_SIZE = 30
+private const val PERCENT = 100L
 
 internal fun <T, R> Resource<T>.map(transform: (T) -> R): Resource<R> = when (this) {
     is Resource.Success -> Resource.Success(transform(data))
