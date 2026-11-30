@@ -5,9 +5,13 @@ import androidx.lifecycle.viewModelScope
 import com.wmt.app.data.repository.ImRepository
 import com.wmt.app.domain.im.ImConversation
 import com.wmt.app.domain.im.ImMe
+import com.wmt.app.domain.im.activeTypers
+import com.wmt.app.domain.im.typingLabel
 import com.wmt.app.util.Resource
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -25,6 +29,8 @@ data class MessagesUiState(
     val loadingMore: Boolean = false,
     val hasMore: Boolean = false,
     val error: String? = null,
+    /** "Ana is typing…" per conversation id, shown in place of the preview. */
+    val typing: Map<Long, String> = emptyMap(),
 )
 
 private data class ListFlags(
@@ -33,6 +39,8 @@ private data class ListFlags(
     val error: String? = null,
 )
 
+private const val CLOCK_MS = 1_000L
+
 @HiltViewModel
 class MessagesViewModel @Inject constructor(
     private val repository: ImRepository,
@@ -40,8 +48,18 @@ class MessagesViewModel @Inject constructor(
 
     private val flags = MutableStateFlow(ListFlags())
 
-    val uiState: StateFlow<MessagesUiState> = combine(repository.state, flags) { im, f ->
+    private val clock = flow {
+        while (true) {
+            emit(System.currentTimeMillis())
+            delay(CLOCK_MS)
+        }
+    }
+
+    val uiState: StateFlow<MessagesUiState> = combine(repository.state, flags, clock) { im, f, now ->
         MessagesUiState(
+            typing = im.typing.keys.mapNotNull { id ->
+                typingLabel(im.typing.activeTypers(id, now))?.let { id to it }
+            }.toMap(),
             me = im.me,
             conversations = im.conversations,
             loading = !im.listLoaded && f.error == null,

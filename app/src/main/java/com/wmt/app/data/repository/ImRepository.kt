@@ -6,6 +6,8 @@ import com.wmt.app.data.remote.ProgressRequestBody
 import com.wmt.app.data.remote.api.ImApi
 import com.wmt.app.data.remote.dto.ImCreateConversationRequest
 import com.wmt.app.data.remote.dto.ImEditMessageRequest
+import com.wmt.app.data.remote.dto.ImReceiptDto
+import com.wmt.app.data.remote.dto.ImReceiptRequest
 import com.wmt.app.data.remote.dto.toDomain
 import com.wmt.app.data.remote.safeApiCall
 import com.wmt.app.di.ApplicationScope
@@ -21,18 +23,24 @@ import com.wmt.app.domain.im.SendState
 import com.wmt.app.domain.im.asDeleted
 import com.wmt.app.domain.im.disabled
 import com.wmt.app.domain.im.forRetry
+import com.wmt.app.domain.im.lastConfirmedId
+import com.wmt.app.domain.im.markedRead
+import com.wmt.app.domain.im.maxCursor
 import com.wmt.app.domain.im.mergeMessages
 import com.wmt.app.domain.im.oldestConfirmedId
 import com.wmt.app.domain.im.sendFailureText
 import com.wmt.app.domain.im.sendWithRetry
+import com.wmt.app.domain.im.shouldSendTyping
 import com.wmt.app.domain.im.sortConversations
 import com.wmt.app.domain.im.upsertConversation
 import com.wmt.app.domain.im.upsertConversations
 import com.wmt.app.domain.im.withNewMessage
+import com.wmt.app.domain.im.withReceipt
 import com.wmt.app.util.AppError
 import com.wmt.app.util.Resource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,6 +54,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.MultipartBody
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -364,6 +373,100 @@ class ImRepository @Inject constructor(
         _notices.tryEmit(ImNotice.ConversationGone(conversationId, "This conversation is no longer available"))
     }
 
+    // --- Receipts, unread and typing --------------------------------------
+
+    /** The conversation whose chat screen is open, whatever its scroll position. */
+    @Volatile
+    var openConversationId: Long? = null
+        private set
+
+    /** The conversation open, resumed and scrolled to the newest message: being read now. */
+    @Volatile
+    var readingConversationId: Long? = null
+        private set
+
+    /** What the chat screen reports about itself, so arrivals are counted correctly. */
+    fun setViewing(conversationId: Long, open: Boolean, atNewest: Boolean) {
+        if (open) {
+            openConversationId = conversationId
+            readingConversationId = if (atNewest) conversationId else readingConversationId.takeIf { it != conversationId }
+        } else {
+            if (openConversationId == conversationId) openConversationId = null
+            if (readingConversationId == conversationId) readingConversationId = null
+        }
+    }
+
+    /** A message from someone else reached this device. Fire and forget. */
+    fun sendDelivered(conversationId: Long, messageId: Long) {
+        scope.launch {
+            val result = call { api.delivered(conversationId, ImReceiptRequest(messageId)) }
+            if (result is Resource.Success) applyMyCursors(result.data)
+        }
+    }
+
+    private val readJobs = ConcurrentHashMap<Long, Job>()
+    private val readAgain = ConcurrentHashMap.newKeySet<Long>()
+
+    /**
+     * The conversation is on screen at its newest message: it is read. Unread drops to 0
+     * at once; the server hears about it at most once a second (a burst of arrivals while
+     * reading is one call, plus one at the end for the last of them).
+     */
+    fun markRead(conversationId: Long) {
+        val held = _state.value.conversation(conversationId)
+        if (held != null && held.unread > 0) {
+            _state.update { it.markedRead(conversationId) }
+        }
+        readListeners.forEach { runCatching { it(conversationId) } }
+
+        if (readJobs[conversationId]?.isActive == true) {
+            readAgain += conversationId
+            return
+        }
+        readJobs[conversationId] = scope.launch {
+            do {
+                readAgain -= conversationId
+                val newest = _state.value.messages[conversationId]?.items?.let(::lastConfirmedId)
+                val result = call { api.read(conversationId, ImReceiptRequest(newest)) }
+                if (result is Resource.Success) applyMyCursors(result.data)
+                delay(READ_DEBOUNCE_MS)
+            } while (conversationId in readAgain)
+        }
+    }
+
+    /** Told when a conversation is read here or elsewhere: its notification goes. */
+    private val readListeners = java.util.concurrent.CopyOnWriteArrayList<(Long) -> Unit>()
+
+    fun onConversationRead(listener: (Long) -> Unit) {
+        readListeners += listener
+    }
+
+    private fun applyMyCursors(receipt: ImReceiptDto) {
+        val me = _state.value.me ?: return
+        _state.update { state ->
+            state.copy(
+                conversations = state.conversations.map { c ->
+                    if (c.id != receipt.conversationId) {
+                        c
+                    } else {
+                        c.withReceipt(me.id, receipt.lastReadMessageId, receipt.lastDeliveredMessageId)
+                            .copy(myLastReadMessageId = maxCursor(c.myLastReadMessageId, receipt.lastReadMessageId))
+                    }
+                },
+            )
+        }
+    }
+
+    private val typingSentAt = ConcurrentHashMap<Long, Long>()
+
+    /** I am typing: tell the others, at most once every four seconds. Failures are ignored. */
+    fun sendTyping(conversationId: Long) {
+        val now = System.currentTimeMillis()
+        if (!shouldSendTyping(typingSentAt[conversationId], now)) return
+        typingSentAt[conversationId] = now
+        scope.launch { call { api.typing(conversationId) } }
+    }
+
     // --- Local state -------------------------------------------------------
 
     /** Replaces the stored copy of a conversation (or adds it). */
@@ -417,6 +520,9 @@ class ImRepository @Inject constructor(
     /** Sign-out: forget everything. */
     fun clear() {
         _state.update { it.disabled() }
+        openConversationId = null
+        readingConversationId = null
+        typingSentAt.clear()
     }
 
     /**
@@ -447,6 +553,7 @@ sealed interface ImNotice {
 }
 
 private const val PAGE_SIZE = 30
+private const val READ_DEBOUNCE_MS = 1_000L
 private const val PERCENT = 100L
 
 internal fun <T, R> Resource<T>.map(transform: (T) -> R): Resource<R> = when (this) {

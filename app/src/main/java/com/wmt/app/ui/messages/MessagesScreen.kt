@@ -127,6 +127,7 @@ fun MessagesScreen(
                             conversation = conversation,
                             meId = state.me?.id,
                             onClick = { onOpenConversation(conversation.id) },
+                            typingLabel = state.typing[conversation.id],
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     }

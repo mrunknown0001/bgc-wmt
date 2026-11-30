@@ -22,6 +22,8 @@ data class ImStoreState(
     val listLoaded: Boolean = false,
     /** Messages held per conversation id. Memory only. */
     val messages: Map<Long, ConversationMessages> = emptyMap(),
+    /** Who is typing, per conversation. See ImReceipts.kt. */
+    val typing: TypingMap = emptyMap(),
 ) {
     fun conversation(id: Long): ImConversation? = conversations.firstOrNull { it.id == id }
 }

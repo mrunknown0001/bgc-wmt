@@ -30,7 +30,11 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Done
+import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -52,6 +56,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,10 +74,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wmt.app.domain.im.ImConversation
 import com.wmt.app.domain.im.ImMessage
+import com.wmt.app.domain.im.ReceiptStatus
 import com.wmt.app.domain.im.SendState
+import com.wmt.app.domain.im.myNewestMessageId
+import com.wmt.app.domain.im.receiptStatus
+import com.wmt.app.domain.im.seenBy
 import com.wmt.app.ui.components.ErrorView
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -113,6 +124,7 @@ fun ChatScreen(
         },
         bottomBar = {
             Composer(
+                typing = state.typing,
                 state = composer,
                 maxLength = viewModel.maxBodyLength(),
                 onTextChange = viewModel::onTextChange,
@@ -188,13 +200,34 @@ private fun ChatHeader(conversation: ImConversation?, onOpenGroupInfo: (Long) ->
 
 @Composable
 private fun MessageList(state: ChatUiState, viewModel: ChatViewModel) {
-    val rows = remember(state.messages) { chatRows(state.messages) }
+    val rows = remember(state.messages, state.unreadAfterId) {
+        chatRows(state.messages, unreadAfterId = state.unreadAfterId)
+    }
     // Newest at the bottom: the list runs reversed, so index 0 is the newest row and
     // older pages are appended at the far end without moving what is on screen.
     val reversed = remember(rows) { rows.asReversed() }
     val listState = rememberLazyListState()
     val isGroup = state.conversation?.isGroup == true
     val meId = state.me?.id
+    val conversation = state.conversation
+    val newestMine = remember(state.messages, meId) { meId?.let { myNewestMessageId(state.messages, it) } }
+
+    // Opened with unread: land on "New messages" rather than the bottom, once.
+    var positioned by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(reversed.isNotEmpty()) {
+        if (reversed.isEmpty() || positioned) return@LaunchedEffect
+        val divider = reversed.indexOfFirst { it is ChatRow.UnreadDivider }
+        if (divider > 0) listState.scrollToItem(divider)
+        positioned = true
+    }
+
+    // Read receipts: resumed and scrolled to the newest message.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val resumed by lifecycle.currentStateFlow.collectAsStateWithLifecycle()
+    val atNewest by remember { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
+    LaunchedEffect(resumed, atNewest, positioned) {
+        viewModel.setVisibility(resumed.isAtLeast(Lifecycle.State.RESUMED), atNewest && positioned)
+    }
 
     LaunchedEffect(listState) {
         snapshotFlow {
@@ -225,12 +258,27 @@ private fun MessageList(state: ChatUiState, viewModel: ChatViewModel) {
             when (row) {
                 is ChatRow.Day -> DaySeparatorRow(row)
                 ChatRow.UnreadDivider -> UnreadDividerRow()
-                is ChatRow.Message -> MessageRow(
-                    row = row,
-                    isGroup = isGroup,
-                    mine = row.message.sender?.id == meId && meId != null,
-                    viewModel = viewModel,
-                )
+                is ChatRow.Message -> {
+                    val mine = row.message.sender?.id == meId && meId != null
+                    MessageRow(
+                        row = row,
+                        isGroup = isGroup,
+                        mine = mine,
+                        receipt = if (mine && conversation != null && meId != null) {
+                            receiptStatus(row.message, conversation, meId)
+                        } else {
+                            null
+                        },
+                        seenBy = if (isGroup && conversation != null && meId != null &&
+                            row.message.id != null && row.message.id == newestMine
+                        ) {
+                            seenBy(conversation, row.message.id, meId)
+                        } else {
+                            emptyList()
+                        },
+                        viewModel = viewModel,
+                    )
+                }
             }
         }
         if (state.loadingOlder) {
@@ -277,7 +325,14 @@ private fun UnreadDividerRow() {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageRow(row: ChatRow.Message, isGroup: Boolean, mine: Boolean, viewModel: ChatViewModel) {
+private fun MessageRow(
+    row: ChatRow.Message,
+    isGroup: Boolean,
+    mine: Boolean,
+    receipt: ReceiptStatus?,
+    seenBy: List<String>,
+    viewModel: ChatViewModel,
+) {
     val message = row.message
     if (message.isSystem) {
         Text(
@@ -339,13 +394,21 @@ private fun MessageRow(row: ChatRow.Message, isGroup: Boolean, mine: Boolean, vi
                     onDelete = { confirmDelete = true },
                 )
             }
-            when (message.sendState) {
-                SendState.FAILED -> FailedRow(
+            when {
+                message.sendState == SendState.FAILED -> FailedRow(
                     error = message.error,
                     onRetry = { viewModel.retry(message) },
                     onDiscard = { viewModel.discard(message) },
                 )
-                else -> Unit
+                receipt != null && !message.deleted -> ReceiptTicks(receipt)
+            }
+            if (seenBy.isNotEmpty()) {
+                Text(
+                    "Seen by ${seenBy.joinToString(", ")}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(end = 4.dp, top = 2.dp),
+                )
             }
         }
     }
@@ -422,6 +485,30 @@ private fun ColumnScope.BubbleFooter(message: ImMessage, content: androidx.compo
     }
 }
 
+/**
+ * One tick for sent, two for delivered, two in the accent colour for read. Under the
+ * bubble rather than inside it: on my own (accent-coloured) bubble the read colour
+ * would not show.
+ */
+@Composable
+private fun ReceiptTicks(status: ReceiptStatus) {
+    val (icon, tint) = when (status) {
+        ReceiptStatus.SENDING -> Icons.Default.Schedule to MaterialTheme.colorScheme.onSurfaceVariant
+        ReceiptStatus.FAILED -> Icons.Default.ErrorOutline to MaterialTheme.colorScheme.error
+        ReceiptStatus.SENT -> Icons.Default.Done to MaterialTheme.colorScheme.onSurfaceVariant
+        ReceiptStatus.DELIVERED -> Icons.Default.DoneAll to MaterialTheme.colorScheme.onSurfaceVariant
+        ReceiptStatus.READ -> Icons.Default.DoneAll to MaterialTheme.colorScheme.primary
+    }
+    Icon(
+        icon,
+        contentDescription = status.label,
+        tint = tint,
+        modifier = Modifier
+            .padding(end = 4.dp, top = 2.dp)
+            .size(14.dp),
+    )
+}
+
 @Composable
 private fun FailedRow(error: String?, onRetry: () -> Unit, onDiscard: () -> Unit) {
     Column(horizontalAlignment = Alignment.End) {
@@ -474,6 +561,7 @@ private fun MessageMenu(
 
 @Composable
 private fun Composer(
+    typing: String?,
     state: ComposerState,
     maxLength: Int,
     onTextChange: (androidx.compose.ui.text.input.TextFieldValue) -> Unit,
@@ -486,6 +574,14 @@ private fun Composer(
     val canSubmit = state.text.text.isNotBlank() && !overLimit && !state.saving
     Surface(tonalElevation = 2.dp, modifier = Modifier.navigationBarsPadding().imePadding()) {
         Column(Modifier.fillMaxWidth()) {
+            if (typing != null) {
+                Text(
+                    typing,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(start = 20.dp, top = 6.dp),
+                )
+            }
             if (state.editing != null) {
                 Row(
                     Modifier

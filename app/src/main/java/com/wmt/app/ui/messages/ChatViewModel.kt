@@ -11,7 +11,11 @@ import com.wmt.app.domain.im.ImConversation
 import com.wmt.app.domain.im.ImMe
 import com.wmt.app.domain.im.ImMessage
 import com.wmt.app.domain.im.canDelete
+import com.wmt.app.domain.im.activeTypers
 import com.wmt.app.domain.im.canEdit
+import com.wmt.app.domain.im.lastConfirmedId
+import com.wmt.app.domain.im.typingLabel
+import com.wmt.app.domain.im.unreadDividerAfter
 import com.wmt.app.domain.im.wrapSelection
 import com.wmt.app.util.AppError
 import com.wmt.app.util.Resource
@@ -21,7 +25,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -40,6 +50,10 @@ data class ChatUiState(
     val loadingOlder: Boolean = false,
     /** A failure with nothing yet on screen. */
     val error: String? = null,
+    /** "New messages" goes after this id; fixed when the screen opens, so reading does not move it. */
+    val unreadAfterId: Long? = null,
+    /** "Ana is typing…", or null. */
+    val typing: String? = null,
 )
 
 /** The composer: what is typed, and whether it is editing a sent message. */
@@ -62,6 +76,8 @@ sealed interface ChatEvent {
     data class Close(val message: String) : ChatEvent
 }
 
+private const val CLOCK_MS = 1_000L
+
 private data class LoadFlags(val loading: Boolean = true, val loadingOlder: Boolean = false, val error: String? = null)
 
 @HiltViewModel
@@ -74,9 +90,23 @@ class ChatViewModel @Inject constructor(
 
     private val flags = MutableStateFlow(LoadFlags())
 
-    val uiState: StateFlow<ChatUiState> = combine(repository.state, flags) { im, f ->
+    /** Captured the first time the conversation is known, then left alone. */
+    private val unreadAfter = MutableStateFlow<Long?>(null)
+    private var unreadCaptured = false
+
+    /** Ticks once a second, so a typing line expires on time even with no new signal. */
+    private val clock = flow {
+        while (true) {
+            emit(System.currentTimeMillis())
+            delay(CLOCK_MS)
+        }
+    }
+
+    val uiState: StateFlow<ChatUiState> = combine(repository.state, flags, unreadAfter, clock) { im, f, after, now ->
         val held = im.messages[conversationId]
         ChatUiState(
+            unreadAfterId = after,
+            typing = typingLabel(im.typing.activeTypers(conversationId, now)),
             conversationId = conversationId,
             conversation = im.conversation(conversationId),
             me = im.me,
@@ -94,7 +124,34 @@ class ChatViewModel @Inject constructor(
     private val _events = Channel<ChatEvent>(Channel.BUFFERED)
     val events = _events.receiveAsFlow()
 
+    /** What the screen reports: resumed, and scrolled to the newest message. */
+    private val visibility = MutableStateFlow(false to false)
+
     init {
+        viewModelScope.launch {
+            repository.state
+                .map { it.conversation(conversationId) }
+                .filterNotNull()
+                .first()
+                .let { conversation ->
+                    if (!unreadCaptured) {
+                        unreadCaptured = true
+                        unreadAfter.value = unreadDividerAfter(conversation)
+                    }
+                }
+        }
+        // On screen at the newest message means read: now, and again whenever a newer
+        // message arrives while it stays that way.
+        viewModelScope.launch {
+            val newest = repository.state
+                .map { it.messages[conversationId]?.items?.let(::lastConfirmedId) }
+                .distinctUntilChanged()
+            combine(visibility, newest) { (resumed, atNewest), id -> Triple(resumed, atNewest, id) }
+                .collect { (resumed, atNewest, id) ->
+                    repository.setViewing(conversationId, open = true, atNewest = resumed && atNewest)
+                    if (resumed && atNewest && id != null) repository.markRead(conversationId)
+                }
+        }
         viewModelScope.launch {
             repository.notices.collect { notice ->
                 if (notice is ImNotice.ConversationGone && notice.conversationId == conversationId) {
@@ -140,7 +197,23 @@ class ChatViewModel @Inject constructor(
 
     // --- Composer ----------------------------------------------------------
 
-    fun onTextChange(value: TextFieldValue) = _composer.update { it.copy(text = value) }
+    fun onTextChange(value: TextFieldValue) {
+        val before = _composer.value
+        _composer.update { it.copy(text = value) }
+        // Typing, not moving the cursor: only a change of text counts.
+        if (before.editing == null && value.text != before.text.text && value.text.isNotBlank()) {
+            repository.sendTyping(conversationId)
+        }
+    }
+
+    /** The screen's lifecycle and scroll position, for read receipts. */
+    fun setVisibility(resumed: Boolean, atNewest: Boolean) {
+        visibility.value = resumed to atNewest
+    }
+
+    override fun onCleared() {
+        repository.setViewing(conversationId, open = false, atNewest = false)
+    }
 
     /** Bold, Italic, Strikethrough or Code on the selection (or an empty pair at the cursor). */
     fun format(action: FormatAction) = _composer.update { state ->
