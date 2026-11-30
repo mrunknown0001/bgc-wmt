@@ -8,10 +8,16 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.wmt.app.data.remote.SessionManager
 import com.wmt.app.data.repository.ImRepository
 import com.wmt.app.di.ApplicationScope
+import com.wmt.app.domain.im.LifecycleSignal
+import com.wmt.app.domain.im.Liveness
+import com.wmt.app.domain.im.beatsUntilNext
 import com.wmt.app.domain.repository.AuthRepository
+import com.wmt.app.util.AppError
 import com.wmt.app.util.NetworkMonitor
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -53,6 +59,41 @@ class ImSession @Inject constructor(
     /** Whether the socket has connected since chat was last switched on. */
     private val connectedBefore = AtomicBoolean(false)
 
+    /** Signed in, foreground and enabled: the heartbeat runs exactly while this is live. */
+    private var liveness = Liveness()
+    private var heartbeatJob: Job? = null
+
+    @Synchronized
+    private fun signal(signal: LifecycleSignal) {
+        val wasLive = liveness.live
+        liveness = liveness.on(signal)
+        val live = liveness.live
+        if (live && !wasLive) startHeartbeat()
+        if (!live && wasLive) stopHeartbeat()
+    }
+
+    /**
+     * `POST /api/im/heartbeat` once straight away, then every
+     * `limits.heartbeat_interval_seconds`. A 429 skips one beat.
+     */
+    private fun startHeartbeat() {
+        heartbeatJob?.cancel()
+        heartbeatJob = scope.launch {
+            while (isActive) {
+                val interval = repository.state.value.me?.limits?.heartbeatIntervalSeconds ?: 0
+                // The server sets the interval; without one there is nothing to keep time by.
+                if (interval <= 0) break
+                val error = repository.heartbeat()
+                delay(interval * 1_000L * beatsUntilNext(rateLimited = error is AppError.RateLimited))
+            }
+        }
+    }
+
+    private fun stopHeartbeat() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+    }
+
     /** Call once, from Application.onCreate (main thread). */
     fun start() {
         if (started) return
@@ -63,13 +104,18 @@ class ImSession @Inject constructor(
                 override fun onStop(owner: LifecycleOwner) { foreground.value = false }
             },
         )
-        repository.onDisabled { stopLive(forget = true) }
+        repository.onDisabled {
+            signal(LifecycleSignal.DISABLED)
+            stopLive(forget = true)
+        }
 
         scope.launch {
             var wasLoggedIn = false
             combine(authRepository.isLoggedIn.distinctUntilChanged(), foreground) { loggedIn, fg ->
                 loggedIn to fg
             }.collectLatest { (loggedIn, fg) ->
+                signal(if (loggedIn) LifecycleSignal.SIGNED_IN else LifecycleSignal.SIGNED_OUT)
+                signal(if (fg) LifecycleSignal.FOREGROUND else LifecycleSignal.BACKGROUND)
                 when {
                     !loggedIn -> {
                         if (wasLoggedIn) signedOut()
@@ -102,6 +148,7 @@ class ImSession @Inject constructor(
             while (sessionManager.token.isNullOrBlank()) delay(TOKEN_POLL_MS)
         }
         if (!repository.refreshMe()) return
+        signal(LifecycleSignal.ENABLED)
         repository.refreshConversations()
         connect()
     }

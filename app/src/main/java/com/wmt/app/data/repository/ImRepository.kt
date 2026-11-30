@@ -7,9 +7,11 @@ import com.wmt.app.data.remote.AttachmentPartFactory
 import com.wmt.app.data.remote.ProgressRequestBody
 import com.wmt.app.data.remote.api.ImApi
 import com.wmt.app.data.remote.dto.ImCreateConversationRequest
+import com.wmt.app.data.remote.dto.ImCustomStatusRequest
 import com.wmt.app.data.remote.dto.ImEditMessageRequest
 import com.wmt.app.data.remote.dto.ImReceiptDto
 import com.wmt.app.data.remote.dto.ImReceiptRequest
+import com.wmt.app.data.remote.dto.ImStatusRequest
 import com.wmt.app.data.remote.dto.toDomain
 import com.wmt.app.data.remote.safeApiCall
 import com.wmt.app.di.ApplicationScope
@@ -25,6 +27,8 @@ import com.wmt.app.domain.im.ImMessageType
 import com.wmt.app.domain.im.ImSender
 import com.wmt.app.domain.im.ImStoreState
 import com.wmt.app.domain.im.PendingFile
+import com.wmt.app.domain.im.Presence
+import com.wmt.app.domain.im.customStatusBody
 import com.wmt.app.domain.im.SendState
 import com.wmt.app.domain.im.asDeleted
 import com.wmt.app.domain.im.disabled
@@ -59,7 +63,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.squareup.moshi.JsonAdapter
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -475,6 +482,67 @@ class ImRepository @Inject constructor(
         scope.launch { call { api.typing(conversationId) } }
     }
 
+    // --- Presence, heartbeat and custom status ------------------------------
+
+    /**
+     * One heartbeat. The answer corrects the badge and my effective status.
+     *
+     * @return the error, if any, so the loop can skip a beat on a 429.
+     */
+    suspend fun heartbeat(): AppError? {
+        return when (val result = call { api.heartbeat() }) {
+            is Resource.Success -> {
+                _state.update { state ->
+                    state.copy(
+                        unreadTotal = result.data.unread,
+                        me = state.me?.copy(effectiveStatus = Presence.from(result.data.effectiveStatus)),
+                    )
+                }
+                null
+            }
+            is Resource.Error -> result.error
+            is Resource.Loading -> null
+        }
+    }
+
+    /** The launcher badge after a push: the count alone, without the rest of `/me`. */
+    suspend fun refreshUnreadCount(): Int? {
+        val result = call { api.unreadCount() }
+        if (result !is Resource.Success) return null
+        _state.update { it.copy(unreadTotal = result.data.unread) }
+        return result.data.unread
+    }
+
+    /** Online, Away, Do not disturb, or Appear offline. */
+    suspend fun setStatus(status: Presence): Resource<Unit> {
+        val result = call { api.setStatus(ImStatusRequest(status.wire)) }
+        if (result is Resource.Success) {
+            _state.update { state ->
+                state.copy(
+                    me = state.me?.copy(
+                        status = Presence.from(result.data.status),
+                        effectiveStatus = Presence.from(result.data.effectiveStatus),
+                    ),
+                )
+            }
+        }
+        return result.discard()
+    }
+
+    private val customStatusAdapter = moshi.adapter(ImCustomStatusRequest::class.java).serializeNulls()
+
+    /** Words only: presence and push are unaffected. Both null clears it. */
+    suspend fun setCustomStatus(emoji: String?, text: String?): Resource<Unit> {
+        val json = customStatusJson(customStatusAdapter, emoji, text)
+        val result = call { api.setCustomStatus(json.toRequestBody(JSON)) }
+        if (result is Resource.Success) {
+            _state.update { state ->
+                state.copy(me = state.me?.copy(customStatus = result.data.customStatus.toDomain()))
+            }
+        }
+        return result.discard()
+    }
+
     // --- Realtime ----------------------------------------------------------
 
     private val eventParser = ImEventParser(moshi)
@@ -628,6 +696,16 @@ private const val PAGE_SIZE = 30
 private const val READ_DEBOUNCE_MS = 1_000L
 private const val RESYNC_PAGE = 50
 private const val TAG = "ImRepository"
+private val JSON = "application/json".toMediaType()
+
+/**
+ * The custom-status body with both keys always present: a null is how a half, or the
+ * whole status, is cleared.
+ */
+internal fun customStatusJson(adapter: JsonAdapter<ImCustomStatusRequest>, emoji: String?, text: String?): String {
+    val (e, t) = customStatusBody(emoji, text)
+    return adapter.toJson(ImCustomStatusRequest(emoji = e, text = t))
+}
 private const val PERCENT = 100L
 
 internal fun <T, R> Resource<T>.map(transform: (T) -> R): Resource<R> = when (this) {

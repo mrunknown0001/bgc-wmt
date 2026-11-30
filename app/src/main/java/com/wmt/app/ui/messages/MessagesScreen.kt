@@ -35,6 +35,9 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -70,6 +73,8 @@ fun MessagesScreen(
     val scrollBehavior = TopAppBarDefaults.enterAlwaysScrollBehavior()
     val snackbarHostState = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
+    var statusOpen by rememberSaveable { mutableStateOf(false) }
+    if (statusOpen) StatusSheet(onDismiss = { statusOpen = false })
 
     LaunchedEffect(listState) {
         snapshotFlow {
@@ -93,7 +98,10 @@ fun MessagesScreen(
             WmtTopAppBar(
                 title = "Messages",
                 scrollBehavior = scrollBehavior,
-                actions = { ProfileAvatarAction(user = currentUser, onClick = onOpenProfile) },
+                actions = {
+                    MyStatusAction(state.me) { statusOpen = true }
+                    ProfileAvatarAction(user = currentUser, onClick = onOpenProfile)
+                },
             )
         },
         floatingActionButton = {
