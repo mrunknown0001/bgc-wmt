@@ -11,6 +11,7 @@ import com.wmt.app.data.remote.dto.ImConversationDto
 import com.wmt.app.data.remote.dto.ImCreateConversationRequest
 import com.wmt.app.data.remote.dto.ImCustomStatusRequest
 import com.wmt.app.data.remote.dto.ImEditMessageRequest
+import com.wmt.app.data.remote.dto.ImReactionRequest
 import com.wmt.app.data.remote.dto.ImReceiptDto
 import com.wmt.app.data.remote.dto.ImReceiptRequest
 import com.wmt.app.data.remote.dto.ImRenameRequest
@@ -37,6 +38,7 @@ import com.wmt.app.domain.im.Presence
 import com.wmt.app.domain.im.customStatusBody
 import com.wmt.app.domain.im.SendState
 import com.wmt.app.domain.im.asDeleted
+import com.wmt.app.domain.im.canBeReplyTarget
 import com.wmt.app.domain.im.disabled
 import com.wmt.app.domain.im.forRetry
 import com.wmt.app.domain.im.lastConfirmedId
@@ -45,6 +47,7 @@ import com.wmt.app.domain.im.maxCursor
 import com.wmt.app.domain.im.mergeMessages
 import com.wmt.app.domain.im.oldestConfirmedId
 import com.wmt.app.domain.im.reduce
+import com.wmt.app.domain.im.replyQuoteOf
 import com.wmt.app.domain.im.resyncAfter
 import com.wmt.app.domain.im.sendFailureText
 import com.wmt.app.domain.im.sendWithRetry
@@ -52,6 +55,7 @@ import com.wmt.app.domain.im.shouldSendTyping
 import com.wmt.app.domain.im.sortConversations
 import com.wmt.app.domain.im.upsertConversation
 import com.wmt.app.domain.im.upsertConversations
+import com.wmt.app.domain.im.withMyReaction
 import com.wmt.app.domain.im.withNewMessage
 import com.wmt.app.domain.im.withReceipt
 import com.wmt.app.util.AppError
@@ -246,7 +250,12 @@ class ImRepository @Inject constructor(
      * Queues a message and sends it. It shows at once as pending; the send carries on
      * even if the screen closes. [body] is sent as typed, markers included.
      */
-    fun send(conversationId: Long, body: String, files: List<PendingFile> = emptyList()) {
+    fun send(
+        conversationId: Long,
+        body: String,
+        files: List<PendingFile> = emptyList(),
+        replyTo: ImMessage? = null,
+    ) {
         val me = _state.value.me ?: return
         if (body.isBlank() && files.isEmpty()) return
         val message = ImMessage(
@@ -261,6 +270,7 @@ class ImRepository @Inject constructor(
             deleted = false,
             createdAt = Instant.now(),
             attachments = emptyList(),
+            replyTo = replyTo?.takeIf { it.canBeReplyTarget() }?.let(::replyQuoteOf),
             canEdit = false,
             canDelete = false,
             localSeq = localSeq.incrementAndGet(),
@@ -323,6 +333,8 @@ class ImRepository @Inject constructor(
             clientUuid = AttachmentPartFactory.textPart(uuid),
             body = message.body?.let { AttachmentPartFactory.textPart(it) },
             attachments = withProgress(message.conversationId, uuid, parts),
+            // Kept on the queued message, so a retry answers the same one.
+            replyToId = message.replyTo?.id?.let { AttachmentPartFactory.textPart(it.toString()) },
         ).toDomain()
     }
 
@@ -369,6 +381,31 @@ class ImRepository @Inject constructor(
         when (result) {
             is Resource.Success -> replaceConfirmed(conversationId, result.data.toDomain().asDeleted())
             is Resource.Error -> onConversationError(conversationId, result.error)
+            is Resource.Loading -> Unit
+        }
+        return result.discard()
+    }
+
+    /**
+     * Sets my reaction, or takes it back when [emoji] is null. It shows at once and the
+     * server's answer replaces it; on a refusal what was there is put back.
+     */
+    suspend fun react(conversationId: Long, messageId: Long, emoji: String?): Resource<Unit> {
+        val me = _state.value.me ?: return Resource.Loading()
+        val before = _state.value.messages[conversationId]?.items?.firstOrNull { it.id == messageId }
+            ?: return Resource.Loading()
+        updateMessages(conversationId) { items ->
+            items.map { if (it.id == messageId) it.withMyReaction(ImSender(me.id, me.name, null), emoji) else it }
+        }
+        val result = call {
+            if (emoji == null) api.clearReaction(messageId) else api.setReaction(messageId, ImReactionRequest(emoji))
+        }
+        when (result) {
+            is Resource.Success -> replaceConfirmed(conversationId, result.data.toDomain())
+            is Resource.Error -> {
+                putMessages(conversationId, listOf(before))
+                onConversationError(conversationId, result.error)
+            }
             is Resource.Loading -> Unit
         }
         return result.discard()

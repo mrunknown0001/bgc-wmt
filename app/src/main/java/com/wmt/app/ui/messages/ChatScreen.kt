@@ -3,7 +3,9 @@ package com.wmt.app.ui.messages
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +29,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Check
@@ -63,11 +66,13 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -84,12 +89,15 @@ import com.wmt.app.domain.im.ImAttachment
 import com.wmt.app.domain.im.ImConversation
 import com.wmt.app.domain.im.PendingFile
 import com.wmt.app.domain.im.ImMessage
+import com.wmt.app.domain.im.ImReplyQuote
 import com.wmt.app.domain.im.ReceiptStatus
 import com.wmt.app.domain.im.SendState
+import com.wmt.app.domain.im.firstName
 import com.wmt.app.domain.im.myNewestMessageId
 import com.wmt.app.domain.im.receiptStatus
 import com.wmt.app.domain.im.seenBy
 import com.wmt.app.ui.components.ErrorView
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -145,6 +153,7 @@ fun ChatScreen(
                 onFormat = viewModel::format,
                 onSubmit = viewModel::submit,
                 onCancelEdit = viewModel::cancelEdit,
+                onCancelReply = viewModel::cancelReply,
                 onAttach = { pickFiles.launch(arrayOf("image/*", "application/*", "text/*")) },
                 onRemoveFile = viewModel::removeFile,
             )
@@ -226,6 +235,15 @@ private fun MessageList(state: ChatUiState, viewModel: ChatViewModel, onViewImag
     val isGroup = state.conversation?.isGroup == true
     val meId = state.me?.id
     val conversation = state.conversation
+    val reactions = state.me?.limits?.reactions.orEmpty()
+    val scope = rememberCoroutineScope()
+    // A quote jumps to the message it answers; the list runs reversed.
+    val onJumpTo: (Long) -> Unit = remember(rows) {
+        { messageId ->
+            val index = rows.indexOfFirst { it is ChatRow.Message && it.message.id == messageId }
+            if (index >= 0) scope.launch { listState.animateScrollToItem(rows.size - 1 - index) }
+        }
+    }
     val newestMine = remember(state.messages, meId) { meId?.let { myNewestMessageId(state.messages, it) } }
 
     // Opened with unread: land on "New messages" rather than the bottom, once.
@@ -286,6 +304,8 @@ private fun MessageList(state: ChatUiState, viewModel: ChatViewModel, onViewImag
                             null
                         },
                         onViewImage = onViewImage,
+                        reactions = reactions,
+                        onJumpTo = onJumpTo,
                         seenBy = if (isGroup && conversation != null && meId != null &&
                             row.message.id != null && row.message.id == newestMine
                         ) {
@@ -348,6 +368,8 @@ private fun MessageRow(
     mine: Boolean,
     receipt: ReceiptStatus?,
     onViewImage: (ImAttachment) -> Unit,
+    reactions: List<String>,
+    onJumpTo: (Long) -> Unit,
     seenBy: List<String>,
     viewModel: ChatViewModel,
 ) {
@@ -400,6 +422,7 @@ private fun MessageRow(
                     onViewImage = onViewImage,
                     onOpenFile = viewModel::openAttachment,
                     onSaveFile = viewModel::saveAttachment,
+                    onJumpTo = onJumpTo,
                     modifier = Modifier.combinedClickable(
                         onClick = {},
                         onLongClick = { if (viewModel.actionsFor(message).any) menuOpen = true },
@@ -409,10 +432,20 @@ private fun MessageRow(
                 MessageMenu(
                     expanded = menuOpen,
                     actions = if (menuOpen) viewModel.actionsFor(message) else null,
+                    reactions = reactions,
                     onDismiss = { menuOpen = false },
                     onCopy = { clipboard.setText(AnnotatedString(message.body.orEmpty())) },
+                    onReact = { viewModel.toggleReaction(message, it) },
+                    onReply = { viewModel.startReply(message) },
                     onEdit = { viewModel.startEdit(message) },
                     onDelete = { confirmDelete = true },
+                )
+            }
+            if (message.reactions.isNotEmpty() && !message.deleted) {
+                ReactionChips(
+                    message = message,
+                    mineId = viewModel.meId(),
+                    onToggle = { viewModel.toggleReaction(message, it) },
                 )
             }
             when {
@@ -457,6 +490,7 @@ private fun Bubble(
     onViewImage: (ImAttachment) -> Unit,
     onOpenFile: (ImAttachment) -> Unit,
     onSaveFile: (ImAttachment) -> Unit,
+    onJumpTo: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val container = if (mine) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh
@@ -468,6 +502,10 @@ private fun Bubble(
         modifier = modifier.widthIn(max = 300.dp),
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            message.replyTo?.let { quote ->
+                QuoteBlock(quote, content, onJump = { onJumpTo(quote.id) })
+                Spacer(Modifier.height(4.dp))
+            }
             // A deleted message has no attachments.
             if (!message.deleted) {
                 if (message.attachments.isNotEmpty()) {
@@ -501,6 +539,91 @@ private fun Bubble(
             }
             Spacer(Modifier.height(2.dp))
             BubbleFooter(message, content)
+        }
+    }
+}
+
+/** The short quote above a reply: who and what, or what became of it. */
+@Composable
+private fun QuoteBlock(quote: ImReplyQuote, content: androidx.compose.ui.graphics.Color, onJump: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(content.copy(alpha = 0.12f))
+            .clickable(onClick = onJump)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .width(3.dp)
+                .height(28.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(content.copy(alpha = 0.6f)),
+        )
+        Spacer(Modifier.width(8.dp))
+        Column {
+            Text(
+                quote.sender?.name?.let(::firstName) ?: "Unknown",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = content,
+            )
+            Text(
+                when {
+                    quote.deleted -> "Message deleted"
+                    quote.body != null -> quote.body
+                    quote.hasAttachments -> "Attachment"
+                    else -> "Message deleted"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = content.copy(alpha = MUTED),
+                fontStyle = if (quote.deleted) FontStyle.Italic else FontStyle.Normal,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** The chips under a bubble: each emoji, how many hold it, mine picked out. */
+@Composable
+private fun ReactionChips(message: ImMessage, mineId: Long?, onToggle: (String) -> Unit) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier.padding(top = 2.dp),
+    ) {
+        for (reaction in message.reactions) {
+            ReactionChip(
+                emoji = reaction.emoji,
+                count = reaction.count,
+                mine = mineId != null && reaction.users.any { it.id == mineId },
+                onClick = { onToggle(reaction.emoji) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReactionChip(emoji: String, count: Int, mine: Boolean, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Surface(
+        color = if (mine) scheme.primaryContainer else scheme.surfaceContainerHigh,
+        contentColor = if (mine) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
+        shape = RoundedCornerShape(12.dp),
+        border = if (mine) BorderStroke(1.dp, scheme.primary) else null,
+        modifier = Modifier.clickable(onClickLabel = "React $emoji", onClick = onClick),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(emoji, style = MaterialTheme.typography.bodySmall)
+            if (count > 1) {
+                Spacer(Modifier.width(4.dp))
+                Text(count.toString(), style = MaterialTheme.typography.labelSmall)
+            }
         }
     }
 }
@@ -564,13 +687,38 @@ private fun FailedRow(error: String?, onRetry: () -> Unit, onDiscard: () -> Unit
 private fun MessageMenu(
     expanded: Boolean,
     actions: MessageActions?,
+    reactions: List<String>,
     onDismiss: () -> Unit,
     onCopy: () -> Unit,
+    onReact: (String) -> Unit,
+    onReply: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
     DropdownMenu(expanded = expanded && actions != null, onDismissRequest = onDismiss) {
         if (actions == null) return@DropdownMenu
+        if (actions.react && reactions.isNotEmpty()) {
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                for (emoji in reactions) {
+                    Text(
+                        emoji,
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClickLabel = "React $emoji") { onDismiss(); onReact(emoji) }
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            HorizontalDivider()
+        }
+        if (actions.react) {
+            DropdownMenuItem(
+                text = { Text("Reply") },
+                leadingIcon = { Icon(Icons.AutoMirrored.Filled.Reply, contentDescription = null) },
+                onClick = { onDismiss(); onReply() },
+            )
+        }
         if (actions.copy) {
             DropdownMenuItem(
                 text = { Text("Copy text") },
@@ -596,6 +744,36 @@ private fun MessageMenu(
 }
 
 @Composable
+private fun ComposerReplyBar(target: ImMessage, onCancel: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 4.dp, top = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.AutoMirrored.Filled.Reply, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                "Replying to ${target.sender?.name?.let(::firstName) ?: "Unknown"}",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                target.body?.replace(Regex("\\s+"), " ")?.take(80) ?: "Attachment",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        IconButton(onClick = onCancel) {
+            Icon(Icons.Default.Close, contentDescription = "Cancel reply")
+        }
+    }
+}
+
+@Composable
 private fun Composer(
     typing: String?,
     state: ComposerState,
@@ -604,6 +782,7 @@ private fun Composer(
     onFormat: (FormatAction) -> Unit,
     onSubmit: () -> Unit,
     onCancelEdit: () -> Unit,
+    onCancelReply: () -> Unit,
     onAttach: () -> Unit,
     onRemoveFile: (PendingFile) -> Unit,
 ) {
@@ -640,6 +819,9 @@ private fun Composer(
                         Icon(Icons.Default.Close, contentDescription = "Cancel editing")
                     }
                 }
+            }
+            if (state.editing == null) state.replyTo?.let { target ->
+                ComposerReplyBar(target, onCancelReply)
             }
             if (state.editing == null) ComposerFileChips(state.files, onRemoveFile)
             Row(

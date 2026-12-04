@@ -17,9 +17,11 @@ import com.wmt.app.domain.im.ImMe
 import com.wmt.app.domain.im.ImMessage
 import com.wmt.app.domain.im.PendingFile
 import com.wmt.app.domain.im.filesProblem
+import com.wmt.app.domain.im.canBeReplyTarget
 import com.wmt.app.domain.im.canDelete
 import com.wmt.app.domain.im.activeTypers
 import com.wmt.app.domain.im.canEdit
+import com.wmt.app.domain.im.myReaction
 import com.wmt.app.domain.im.lastConfirmedId
 import com.wmt.app.domain.im.typingLabel
 import com.wmt.app.domain.im.unreadDividerAfter
@@ -73,11 +75,13 @@ data class ComposerState(
     val saving: Boolean = false,
     /** Picked files, sent with the next message. */
     val files: List<PendingFile> = emptyList(),
+    /** The message this one answers, or null. */
+    val replyTo: ImMessage? = null,
 )
 
 /** What the long-press menu offers on a message. */
-data class MessageActions(val copy: Boolean, val edit: Boolean, val delete: Boolean) {
-    val any: Boolean get() = copy || edit || delete
+data class MessageActions(val copy: Boolean, val react: Boolean, val edit: Boolean, val delete: Boolean) {
+    val any: Boolean get() = copy || react || edit || delete
 }
 
 sealed interface ChatEvent {
@@ -167,6 +171,15 @@ class ChatViewModel @Inject constructor(
                     if (resumed && atNewest && id != null) repository.markRead(conversationId)
                 }
         }
+        // The message being answered was deleted while the composer still held it: stop
+        // answering it, as the server would refuse the reply.
+        viewModelScope.launch {
+            repository.state.collect { im ->
+                val target = _composer.value.replyTo ?: return@collect
+                val held = im.messages[conversationId]?.items?.firstOrNull { it.id == target.id }
+                if (held != null && !held.canBeReplyTarget()) _composer.update { it.copy(replyTo = null) }
+            }
+        }
         viewModelScope.launch {
             repository.notices.collect { notice ->
                 if (notice is ImNotice.ConversationGone && notice.conversationId == conversationId) {
@@ -248,8 +261,8 @@ class ChatViewModel @Inject constructor(
         val text = state.text.text
         if (text.isBlank() && state.files.isEmpty()) return
         if (text.length > maxBodyLength()) return
-        repository.send(conversationId, text, state.files)
-        _composer.update { it.copy(text = TextFieldValue(""), files = emptyList()) }
+        repository.send(conversationId, text, state.files, state.replyTo)
+        _composer.update { it.copy(text = TextFieldValue(""), files = emptyList(), replyTo = null) }
     }
 
     /**
@@ -295,6 +308,8 @@ class ChatViewModel @Inject constructor(
         }
     }
 
+    fun meId(): Long? = repository.state.value.me?.id
+
     fun maxBodyLength(): Int = repository.state.value.me?.limits?.maxBodyLength?.takeIf { it > 0 } ?: Int.MAX_VALUE
 
     // --- Message actions ---------------------------------------------------
@@ -304,7 +319,8 @@ class ChatViewModel @Inject constructor(
         val me = repository.state.value.me
         return MessageActions(
             copy = !message.body.isNullOrEmpty() && !message.deleted,
-            edit = me != null && canEdit(message, me.id, now, me.limits.editWindowMinutes),
+            react = message.canBeReplyTarget(),
+            edit = me != null && canEdit(message, me.id, now, me.limits),
             delete = canDelete(message, me?.id),
         )
     }
@@ -316,6 +332,27 @@ class ChatViewModel @Inject constructor(
 
     fun cancelEdit() {
         _composer.value = ComposerState()
+    }
+
+    /** Answer [message]: the composer shows its quote until the message is sent. */
+    fun startReply(message: ImMessage) {
+        if (!message.canBeReplyTarget()) return
+        _composer.update { it.copy(editing = null, replyTo = message) }
+    }
+
+    fun cancelReply() = _composer.update { it.copy(replyTo = null) }
+
+    /** Picking the emoji I already hold takes it back; any other sets it. */
+    fun toggleReaction(message: ImMessage, emoji: String) {
+        val id = message.id ?: return
+        if (!message.canBeReplyTarget()) return
+        val chosen = if (message.myReaction(repository.state.value.me?.id) == emoji) null else emoji
+        viewModelScope.launch {
+            val result = repository.react(conversationId, id, chosen)
+            if (result is Resource.Error && result.error !is AppError.NotFound) {
+                _events.send(ChatEvent.Announce(result.error.message))
+            }
+        }
     }
 
     private fun saveEdit(message: ImMessage, body: String) {

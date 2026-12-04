@@ -3,6 +3,7 @@ package com.wmt.app.domain.im
 import com.wmt.app.domain.im.ImFixtures.BEN
 import com.wmt.app.domain.im.ImFixtures.ME
 import com.wmt.app.domain.im.ImFixtures.T0
+import com.wmt.app.domain.im.ImFixtures.limits
 import com.wmt.app.domain.im.ImFixtures.message
 import com.wmt.app.ui.messages.ChatRow
 import com.wmt.app.ui.messages.chatRows
@@ -11,6 +12,7 @@ import com.wmt.app.util.Resource
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.ZoneId
@@ -102,9 +104,59 @@ class MessageMergeTest {
     fun `edit closes at the end of the window`() {
         val mine = message(id = 1, senderId = ME, createdAt = T0)
 
-        assertTrue(canEdit(mine, ME, T0.plusSeconds(15 * 60 - 1), editWindowMinutes = 15))
-        assertFalse(canEdit(mine, ME, T0.plusSeconds(15 * 60), editWindowMinutes = 15))
-        assertFalse(canEdit(message(id = 1, senderId = BEN, createdAt = T0), ME, T0, 15))
+        assertTrue(canEdit(mine, ME, T0.plusSeconds(15 * 60 - 1), limits()))
+        assertFalse(canEdit(mine, ME, T0.plusSeconds(15 * 60), limits()))
+        assertFalse(canEdit(message(id = 1, senderId = BEN, createdAt = T0), ME, T0, limits()))
+    }
+
+    @Test
+    fun `no window at all keeps editing open`() {
+        val mine = message(id = 1, senderId = ME, createdAt = T0)
+
+        assertTrue(canEdit(mine, ME, T0.plusSeconds(86_400), limits(editUnlimited = true)))
+    }
+
+    @Test
+    fun `my reaction moves between emoji and is taken off the one I leave`() {
+        val reacted = message(id = 1).withMyReaction(ImSender(ME, "Ana Cruz", null), "👍")
+        assertEquals(listOf("👍"), reacted.reactions.map { it.emoji })
+        assertEquals(1, reacted.reactions.single().count)
+
+        val moved = reacted.withMyReaction(ImSender(ME, "Ana Cruz", null), "❤️")
+        // The emoji I left has nobody on it, so its chip goes.
+        assertEquals(listOf("❤️"), moved.reactions.map { it.emoji })
+        assertEquals(listOf(ME), moved.reactions.single().users.map { it.id })
+
+        assertEquals(emptyList<ImReaction>(), moved.withMyReaction(ImSender(ME, "Ana Cruz", null), null).reactions)
+    }
+
+    @Test
+    fun `a deleted message loses its reactions and quote, and replies to it lose the text`() {
+        val quoteOf = message(id = 100, senderId = BEN, body = "Original")
+        val reply = message(id = 101, senderId = ME, body = "Answer").copy(
+            replyTo = replyQuoteOf(quoteOf),
+            reactions = listOf(ImReaction("👍", 1, listOf(ImSender(ME, "Ana Cruz", null)))),
+        )
+
+        val deleted = reply.withQuoteOfDeleted(100)
+        assertEquals(true, deleted.replyTo?.deleted)
+        assertNull(deleted.replyTo?.body)
+        assertEquals(100L, deleted.replyTo?.id)
+
+        val own = reply.asDeleted()
+        assertTrue(own.reactions.isEmpty())
+        assertNull(own.replyTo)
+        assertTrue(own.deleted)
+    }
+
+    @Test
+    fun `a quote carries at most 200 characters plus an ellipsis`() {
+        val long = message(id = 1, body = "a".repeat(250))
+        val quote = requireNotNull(replyQuoteOf(long))
+
+        assertEquals(203, quote.body?.length)
+        assertTrue(quote.body.orEmpty().endsWith("..."))
+        assertEquals(1L, quote.id)
     }
 
     // --- Sending -----------------------------------------------------------

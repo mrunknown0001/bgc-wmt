@@ -10,6 +10,8 @@ import com.wmt.app.domain.im.ImMe
 import com.wmt.app.domain.im.ImMember
 import com.wmt.app.domain.im.ImMessage
 import com.wmt.app.domain.im.ImMessageType
+import com.wmt.app.domain.im.ImReaction
+import com.wmt.app.domain.im.ImReplyQuote
 import com.wmt.app.domain.im.ImRole
 import com.wmt.app.domain.im.ImSender
 import com.wmt.app.domain.im.Presence
@@ -31,10 +33,12 @@ fun ImLimitsDto.toDomain() = ImLimits(
     maxAttachmentsPerMessage = maxAttachmentsPerMessage,
     maxBodyLength = maxBodyLength,
     allowedExtensions = allowedExtensions.map { it.lowercase() },
+    editUnlimited = editUnlimited,
     editWindowMinutes = editWindowMinutes,
     heartbeatIntervalSeconds = heartbeatIntervalSeconds,
     groupMaxMembers = groupMaxMembers,
     attachmentRetentionDays = attachmentRetentionDays,
+    reactions = reactions,
 )
 
 fun ImMeDto.toDomain() = ImMe(
@@ -58,6 +62,19 @@ fun ImAttachmentDto.toDomain() = ImAttachment(
     inlineUrl = inlineUrl,
 )
 
+fun ImSenderDto.toDomain() = ImSender(id = id, name = name, avatarUrl = avatarUrl)
+
+fun ImReactionDto.toDomain() =
+    ImReaction(emoji = emoji, count = count, users = users.map { it.toDomain() })
+
+fun ImReplyQuoteDto.toDomain() = ImReplyQuote(
+    id = id,
+    sender = sender?.toDomain(),
+    body = body,
+    deleted = deleted,
+    hasAttachments = hasAttachments,
+)
+
 fun ImMessageDto.toDomain() = ImMessage(
     id = id.takeIf { it > 0 },
     conversationId = conversationId,
@@ -69,6 +86,8 @@ fun ImMessageDto.toDomain() = ImMessage(
     deleted = deleted,
     createdAt = parseImInstant(createdAt),
     attachments = if (deleted) emptyList() else attachments.map { it.toDomain() },
+    reactions = if (deleted) emptyList() else reactions.map { it.toDomain() },
+    replyTo = if (deleted) null else replyTo?.toDomain(),
     canEdit = canEdit,
     canDelete = canDelete,
 )

@@ -22,6 +22,8 @@ object ImFixtures {
         deleted: Boolean = false,
         createdAt: Instant? = T0,
         attachments: List<ImAttachment> = emptyList(),
+        reactions: List<ImReaction> = emptyList(),
+        replyTo: ImReplyQuote? = null,
         localSeq: Long = 0,
         sendState: SendState = if (id == null) SendState.PENDING else SendState.CONFIRMED,
     ) = ImMessage(
@@ -35,6 +37,8 @@ object ImFixtures {
         deleted = deleted,
         createdAt = createdAt,
         attachments = attachments,
+        reactions = reactions,
+        replyTo = replyTo,
         canEdit = false,
         canDelete = false,
         localSeq = localSeq,
@@ -99,15 +103,17 @@ object ImFixtures {
         memberCount = members.size,
     )
 
-    fun limits(editWindowMinutes: Int = 15) = ImLimits(
+    fun limits(editWindowMinutes: Int = 15, editUnlimited: Boolean = false) = ImLimits(
         maxAttachmentMb = 10,
         maxAttachmentsPerMessage = 5,
         maxBodyLength = 5000,
         allowedExtensions = listOf("jpg", "png", "pdf"),
+        editUnlimited = editUnlimited,
         editWindowMinutes = editWindowMinutes,
         heartbeatIntervalSeconds = 45,
         groupMaxMembers = 100,
         attachmentRetentionDays = 7,
+        reactions = listOf("👍", "❤️", "😂"),
     )
 
     fun me(id: Long = ME) = ImMe(

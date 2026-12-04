@@ -167,8 +167,74 @@ fun lastConfirmedId(messages: List<ImMessage>): Long? = messages.mapNotNull { it
 fun oldestConfirmedId(messages: List<ImMessage>): Long? = messages.mapNotNull { it.id }.minOrNull()
 
 /** A message as it shows after "Delete for everyone". */
-fun ImMessage.asDeleted(): ImMessage =
-    copy(body = null, attachments = emptyList(), deleted = true, canEdit = false, canDelete = false)
+fun ImMessage.asDeleted(): ImMessage = copy(
+    body = null,
+    attachments = emptyList(),
+    reactions = emptyList(),
+    replyTo = null,
+    deleted = true,
+    canEdit = false,
+    canDelete = false,
+)
+
+/** A reply quoting this message is marked deleted and loses its text, keeping its place. */
+fun ImMessage.withQuoteOfDeleted(id: Long): ImMessage {
+    val quote = replyTo ?: return this
+    return if (quote.id == id) copy(replyTo = quote.copy(deleted = true, body = null)) else this
+}
+
+/**
+ * The quote a reply to [message] carries: at most [REPLY_QUOTE_MAX] characters, with
+ * "..." when cut. Null text when there is none, and "Attachment" comes from the flag.
+ */
+fun replyQuoteOf(message: ImMessage): ImReplyQuote? {
+    val id = message.id ?: return null
+    val body = message.body?.let { text ->
+        if (text.length <= REPLY_QUOTE_MAX) text else text.take(REPLY_QUOTE_MAX) + "..."
+    }
+    return ImReplyQuote(
+        id = id,
+        sender = message.sender,
+        body = body,
+        deleted = false,
+        hasAttachments = message.attachments.isNotEmpty(),
+    )
+}
+
+/** A message that can be replied to: in the conversation, live, and not a notice. */
+fun ImMessage.canBeReplyTarget(): Boolean = isConfirmed && !deleted && !isSystem
+
+const val REPLY_QUOTE_MAX = 200
+
+/** The emoji I hold on this message, if any. */
+fun ImMessage.myReaction(meId: Long?): String? {
+    if (meId == null) return null
+    return reactions.firstOrNull { reaction -> reaction.users.any { it.id == meId } }?.emoji
+}
+
+/**
+ * My reaction set locally before the server answers: taken off every emoji, then put on
+ * [emoji] (appended when it is new to the message; a null only takes mine away).
+ */
+fun ImMessage.withMyReaction(me: ImSender, emoji: String?): ImMessage {
+    val without = reactions.mapNotNull { reaction ->
+        val users = reaction.users.filterNot { it.id == me.id }
+        if (users.isEmpty()) null else reaction.copy(users = users, count = users.size)
+    }
+    val next = if (emoji == null) {
+        without
+    } else {
+        val held = without.firstOrNull { it.emoji == emoji }
+        if (held != null) {
+            without.map {
+                if (it.emoji == emoji) it.copy(users = it.users + me, count = it.users.size + 1) else it
+            }
+        } else {
+            without + ImReaction(emoji, 1, listOf(me))
+        }
+    }
+    return copy(reactions = next)
+}
 
 // --- Edit and delete rights --------------------------------------------------
 
@@ -180,8 +246,9 @@ fun canDelete(message: ImMessage, meId: Long?): Boolean =
     meId != null && message.isConfirmed && message.sender?.id == meId &&
         !message.deleted && message.type == ImMessageType.TEXT
 
-fun canEdit(message: ImMessage, meId: Long?, now: Instant, editWindowMinutes: Int): Boolean {
+fun canEdit(message: ImMessage, meId: Long?, now: Instant, limits: ImLimits): Boolean {
     if (!canDelete(message, meId)) return false
+    if (limits.editUnlimited) return true
     val created = message.createdAt ?: return false
-    return Duration.between(created, now) < Duration.ofMinutes(editWindowMinutes.toLong())
+    return Duration.between(created, now) < Duration.ofMinutes(limits.editWindowMinutes.toLong())
 }

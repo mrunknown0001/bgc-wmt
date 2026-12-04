@@ -37,10 +37,14 @@ data class ImLimits(
     val maxAttachmentsPerMessage: Int,
     val maxBodyLength: Int,
     val allowedExtensions: List<String>,
+    /** True when there is no edit window at all. */
+    val editUnlimited: Boolean,
     val editWindowMinutes: Int,
     val heartbeatIntervalSeconds: Int,
     val groupMaxMembers: Int,
     val attachmentRetentionDays: Int,
+    /** The reaction picker, in the server's order. */
+    val reactions: List<String>,
 )
 
 data class ImMe(
@@ -55,6 +59,23 @@ data class ImMe(
 )
 
 data class ImSender(val id: Long, val name: String, val avatarUrl: String?)
+
+/** One emoji on a message: everyone holding it, in the order they first did. */
+data class ImReaction(val emoji: String, val count: Int, val users: List<ImSender>)
+
+/**
+ * A short quote of the message this one answers. Never the whole original: [body] is at
+ * most 200 characters, and null once the original was deleted or had no text.
+ */
+data class ImReplyQuote(
+    val id: Long,
+    val sender: ImSender?,
+    val body: String?,
+    /** The original was deleted since: show "Message deleted". */
+    val deleted: Boolean,
+    /** The original had files: show "Attachment" when there is no body. */
+    val hasAttachments: Boolean,
+)
 
 data class ImAttachment(
     val id: Long,
@@ -97,6 +118,10 @@ data class ImMessage(
     val deleted: Boolean,
     val createdAt: Instant?,
     val attachments: List<ImAttachment>,
+    /** Grouped by emoji, in the order each was first used; empty when none or deleted. */
+    val reactions: List<ImReaction> = emptyList(),
+    /** The message this one answers; null when deleted or not a reply. */
+    val replyTo: ImReplyQuote? = null,
     val canEdit: Boolean,
     val canDelete: Boolean,
     // --- Local only -------------------------------------------------------

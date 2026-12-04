@@ -12,6 +12,8 @@ import com.wmt.app.data.remote.dto.ImHeartbeatDto
 import com.wmt.app.data.remote.dto.ImMeDto
 import com.wmt.app.data.remote.dto.ImMessageDto
 import com.wmt.app.data.remote.dto.ImMessagePageDto
+import com.wmt.app.data.remote.dto.ImReactionDto
+import com.wmt.app.data.remote.dto.ImReactionRequest
 import com.wmt.app.data.remote.dto.ImReceiptDto
 import com.wmt.app.data.remote.dto.ImReceiptRequest
 import com.wmt.app.data.remote.dto.ImRenameRequest
@@ -64,9 +66,13 @@ class FakeImApi : ImApi {
         clientUuid: RequestBody,
         body: RequestBody?,
         attachments: List<MultipartBody.Part>,
+        replyToId: RequestBody?,
     ) = ImMessageDto(conversationId = conversationId).also { calls += "send $conversationId" }
     override suspend fun editMessage(id: Long, body: ImEditMessageRequest) = ImMessageDto(id = id).also { calls += "edit $id" }
     override suspend fun deleteMessage(id: Long) = ImMessageDto(id = id, deleted = true).also { calls += "delete $id" }
+    override suspend fun setReaction(id: Long, body: ImReactionRequest) =
+        ImMessageDto(id = id, reactions = listOf(ImReactionDto(body.emoji, 1))).also { calls += "react $id ${body.emoji}" }
+    override suspend fun clearReaction(id: Long) = ImMessageDto(id = id).also { calls += "unreact $id" }
     override suspend fun delivered(conversationId: Long, body: ImReceiptRequest) =
         ImReceiptDto(conversationId).also { calls += "delivered $conversationId" }
     override suspend fun read(conversationId: Long, body: ImReceiptRequest) =

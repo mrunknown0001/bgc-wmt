@@ -33,6 +33,9 @@ class ImDtoParsingTest {
           "edited": false, "edited_at": null, "deleted": false,
           "created_at": "2026-11-30T09:15:02+08:00",
           "attachments": [],
+          "reactions": [{"emoji": "❤️", "count": 1, "users": [{"id": 7, "name": "Ben Reyes"}]}],
+          "reply_to": {"id": 805, "sender": {"id": 7, "name": "Ben Reyes"}, "body": "Can we move the 3pm?",
+                       "deleted": false, "has_attachments": false},
           "can_edit": true, "can_delete": true
         }
     """.trimIndent()
@@ -50,6 +53,12 @@ class ImDtoParsingTest {
         assertEquals("Are you free?", message.body)
         assertEquals(Instant.parse("2026-11-30T01:15:02Z"), message.createdAt)
         assertTrue(message.attachments.isEmpty())
+        assertEquals(listOf("❤️"), message.reactions.map { it.emoji })
+        assertEquals(7L, message.reactions.single().users.single().id)
+        assertEquals(805L, message.replyTo?.id)
+        assertEquals("Ben Reyes", message.replyTo?.sender?.name)
+        assertEquals("Can we move the 3pm?", message.replyTo?.body)
+        assertFalse(message.replyTo?.deleted ?: true)
         assertTrue(message.canEdit)
         assertTrue(message.canDelete)
     }
@@ -180,8 +189,10 @@ class ImDtoParsingTest {
                 "max_attachment_mb": 10, "max_attachments_per_message": 5,
                 "max_body_length": 5000,
                 "allowed_extensions": ["jpg","PNG","pdf"],
+                "edit_unlimited": true,
                 "edit_window_minutes": 15, "heartbeat_interval_seconds": 45,
-                "group_max_members": 100, "attachment_retention_days": 7
+                "group_max_members": 100, "attachment_retention_days": 7,
+                "reactions": ["👍", "❤️"]
               }
             }
             """.trimIndent(),
@@ -197,7 +208,9 @@ class ImDtoParsingTest {
             assertEquals(5, maxAttachmentsPerMessage)
             assertEquals(5000, maxBodyLength)
             assertEquals(listOf("jpg", "png", "pdf"), allowedExtensions)
+            assertTrue(editUnlimited)
             assertEquals(15, editWindowMinutes)
+            assertEquals(listOf("👍", "❤️"), reactions)
             assertEquals(45, heartbeatIntervalSeconds)
             assertEquals(100, groupMaxMembers)
             assertEquals(7, attachmentRetentionDays)

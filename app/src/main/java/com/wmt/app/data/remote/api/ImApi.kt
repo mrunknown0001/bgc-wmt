@@ -13,6 +13,7 @@ import com.wmt.app.data.remote.dto.ImMessageDto
 import com.wmt.app.data.remote.dto.ImMessagePageDto
 import com.wmt.app.data.remote.dto.ImReceiptDto
 import com.wmt.app.data.remote.dto.ImReceiptRequest
+import com.wmt.app.data.remote.dto.ImReactionRequest
 import com.wmt.app.data.remote.dto.ImRenameRequest
 import com.wmt.app.data.remote.dto.ImRoleRequest
 import com.wmt.app.data.remote.dto.ImStatusDto
@@ -127,6 +128,7 @@ interface ImApi {
         @Part("client_uuid") clientUuid: RequestBody,
         @Part("body") body: RequestBody?,
         @Part attachments: List<MultipartBody.Part>,
+        @Part("reply_to_id") replyToId: RequestBody?,
     ): ImMessageDto
 
     @PATCH("api/im/messages/{id}")
@@ -134,6 +136,13 @@ interface ImApi {
 
     @DELETE("api/im/messages/{id}")
     suspend fun deleteMessage(@Path("id") id: Long): ImMessageDto
+
+    /** Sets my reaction, replacing any other I had on that message. */
+    @PUT("api/im/messages/{id}/reaction")
+    suspend fun setReaction(@Path("id") id: Long, @Body body: ImReactionRequest): ImMessageDto
+
+    @DELETE("api/im/messages/{id}/reaction")
+    suspend fun clearReaction(@Path("id") id: Long): ImMessageDto
 
     // --- Receipts and typing ----------------------------------------------
 

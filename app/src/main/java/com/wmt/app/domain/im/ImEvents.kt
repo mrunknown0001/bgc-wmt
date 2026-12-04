@@ -7,6 +7,12 @@ sealed interface ImEvent {
     data class MessageSent(val conversationId: Long, val message: ImMessage) : ImEvent
     data class MessageUpdated(val conversationId: Long, val message: ImMessage) : ImEvent
     data class MessageDeleted(val conversationId: Long, val messageId: Long) : ImEvent
+    /** The whole reaction list of one message, not a delta. */
+    data class ReactionUpdated(
+        val conversationId: Long,
+        val messageId: Long,
+        val reactions: List<ImReaction>,
+    ) : ImEvent
     data class ReceiptUpdated(
         val conversationId: Long,
         val userId: Long,
@@ -50,8 +56,14 @@ fun reduce(state: ImStoreState, event: ImEvent, readingConversationId: Long?, no
 
         is ImEvent.MessageDeleted -> Reduced(
             state.withHeldMessages(event.conversationId) { items ->
-                items.map { if (it.id == event.messageId) it.asDeleted() else it }
+                items.map { if (it.id == event.messageId) it.asDeleted() else it.withQuoteOfDeleted(event.messageId) }
             }.withLastMessage(event.conversationId, event.messageId) { it.asDeleted() },
+        )
+
+        is ImEvent.ReactionUpdated -> Reduced(
+            state.withHeldMessages(event.conversationId) { items ->
+                items.map { if (it.id == event.messageId) it.copy(reactions = event.reactions) else it }
+            }.withLastMessage(event.conversationId, event.messageId) { it.copy(reactions = event.reactions) },
         )
 
         is ImEvent.ReceiptUpdated -> {

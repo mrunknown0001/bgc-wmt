@@ -121,6 +121,7 @@ class ImRealtime @Inject constructor() {
             "im.message.sent",
             "im.message.updated",
             "im.message.deleted",
+            "im.reaction.updated",
             "im.receipt.updated",
             "im.typing",
             "im.presence.changed",

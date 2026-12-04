@@ -35,6 +35,26 @@ data class ImAttachmentDto(
 )
 
 @JsonClass(generateAdapter = true)
+data class ImReactionDto(
+    @Json(name = "emoji") val emoji: String = "",
+    @Json(name = "count") val count: Int = 0,
+    @Json(name = "users") val users: List<ImSenderDto> = emptyList(),
+)
+
+/** A short quote of the message a reply answers. */
+@JsonClass(generateAdapter = true)
+data class ImReplyQuoteDto(
+    @Json(name = "id") val id: Long = 0,
+    /** Null if that account is gone. */
+    @Json(name = "sender") val sender: ImSenderDto? = null,
+    /** At most 200 characters plus "..."; null when deleted or attachment-only. */
+    @Json(name = "body") val body: String? = null,
+    /** The original was deleted since. */
+    @Json(name = "deleted") val deleted: Boolean = false,
+    @Json(name = "has_attachments") val hasAttachments: Boolean = false,
+)
+
+@JsonClass(generateAdapter = true)
 data class ImMessageDto(
     @Json(name = "id") val id: Long = 0,
     @Json(name = "conversation_id") val conversationId: Long = 0,
@@ -50,6 +70,9 @@ data class ImMessageDto(
     @Json(name = "deleted") val deleted: Boolean = false,
     @Json(name = "created_at") val createdAt: String? = null,
     @Json(name = "attachments") val attachments: List<ImAttachmentDto> = emptyList(),
+    @Json(name = "reactions") val reactions: List<ImReactionDto> = emptyList(),
+    /** Null when deleted or not a reply. */
+    @Json(name = "reply_to") val replyTo: ImReplyQuoteDto? = null,
     /** Computed for the caller over HTTP; always false in socket payloads. */
     @Json(name = "can_edit") val canEdit: Boolean = false,
     @Json(name = "can_delete") val canDelete: Boolean = false,
@@ -102,10 +125,13 @@ data class ImLimitsDto(
     @Json(name = "max_attachments_per_message") val maxAttachmentsPerMessage: Int = 0,
     @Json(name = "max_body_length") val maxBodyLength: Int = 0,
     @Json(name = "allowed_extensions") val allowedExtensions: List<String> = emptyList(),
+    @Json(name = "edit_unlimited") val editUnlimited: Boolean = false,
     @Json(name = "edit_window_minutes") val editWindowMinutes: Int = 0,
     @Json(name = "heartbeat_interval_seconds") val heartbeatIntervalSeconds: Int = 0,
     @Json(name = "group_max_members") val groupMaxMembers: Int = 0,
     @Json(name = "attachment_retention_days") val attachmentRetentionDays: Int = 0,
+    /** The picker, in order. */
+    @Json(name = "reactions") val reactions: List<String> = emptyList(),
 )
 
 /** `GET /api/im/me`. */
@@ -208,6 +234,9 @@ data class ImRoleRequest(@Json(name = "role") val role: String)
 @JsonClass(generateAdapter = true)
 data class ImEditMessageRequest(@Json(name = "body") val body: String)
 
+@JsonClass(generateAdapter = true)
+data class ImReactionRequest(@Json(name = "emoji") val emoji: String)
+
 /** A null [messageId] is left out of the JSON, which the server reads as "up to the newest". */
 @JsonClass(generateAdapter = true)
 data class ImReceiptRequest(@Json(name = "message_id") val messageId: Long? = null)
@@ -237,6 +266,14 @@ data class ImMessageEventDto(
 data class ImMessageDeletedEventDto(
     @Json(name = "conversation_id") val conversationId: Long = 0,
     @Json(name = "message_id") val messageId: Long = 0,
+)
+
+/** The whole reaction list of one message, not a delta. */
+@JsonClass(generateAdapter = true)
+data class ImReactionEventDto(
+    @Json(name = "conversation_id") val conversationId: Long = 0,
+    @Json(name = "message_id") val messageId: Long = 0,
+    @Json(name = "reactions") val reactions: List<ImReactionDto> = emptyList(),
 )
 
 @JsonClass(generateAdapter = true)

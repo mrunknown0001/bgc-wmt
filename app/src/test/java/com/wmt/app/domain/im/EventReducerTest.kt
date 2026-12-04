@@ -131,6 +131,29 @@ class EventReducerTest {
     }
 
     @Test
+    fun `a deletion clears the text of replies quoting it, but keeps their place`() {
+        val reply = message(id = 101, senderId = ME, body = "Answer", replyTo = replyQuoteOf(held))
+        val result = reduce(state(messages = listOf(held, reply)), ImEvent.MessageDeleted(14, 100))
+
+        val quote = result.state.messages[14]?.items?.last()?.replyTo
+        assertEquals(100L, quote?.id)
+        assertEquals(true, quote?.deleted)
+        assertNull(quote?.body)
+        assertEquals("Answer", result.state.messages[14]?.items?.last()?.body)
+    }
+
+    @Test
+    fun `a reaction event replaces the whole list and never counts as unread`() {
+        val reacted = listOf(ImReaction("👍", 1, listOf(ImSender(BEN, "Ben Reyes", null))))
+        val result = reduce(state(unread = 2), ImEvent.ReactionUpdated(14, 100, reacted))
+
+        assertEquals(reacted, result.state.messages[14]?.items?.single()?.reactions)
+        assertEquals(reacted, result.state.conversation(14)?.lastMessage?.reactions)
+        assertEquals(2, result.state.conversation(14)?.unread)
+        assertTrue(result.effects.isEmpty())
+    }
+
+    @Test
     fun `a receipt for me means I read it elsewhere - unread clears and the notification goes`() {
         val result = reduce(state(unread = 3), ImEvent.ReceiptUpdated(14, ME, 100, 100))
 
@@ -227,6 +250,12 @@ class EventReducerTest {
                 """{"conversation_id":14,"user_id":7,"last_read_message_id":810,"last_delivered_message_id":812}""",
             ),
         )
+        val reacted = parser.parse(
+            "im.reaction.updated",
+            """{"conversation_id":14,"message_id":812,"reactions":[{"emoji":"❤️","count":1,"users":[{"id":7,"name":"Ben"}]}]}""",
+        )
+        assertEquals(ImEvent.ReactionUpdated(14, 812, listOf(ImReaction("❤️", 1, listOf(ImSender(7, "Ben", null))))), reacted)
+
         assertEquals(ImEvent.ConversationRemoved(14), parser.parse("im.conversation.removed", """{"conversation_id":14}"""))
         assertNull(parser.parse("im.something.new", "{}"))
         assertNull(parser.parse("im.typing", "not json"))

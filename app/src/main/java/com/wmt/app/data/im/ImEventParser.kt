@@ -6,6 +6,7 @@ import com.wmt.app.data.remote.dto.ImCustomStatusEventDto
 import com.wmt.app.data.remote.dto.ImMessageDeletedEventDto
 import com.wmt.app.data.remote.dto.ImMessageEventDto
 import com.wmt.app.data.remote.dto.ImPresenceEventDto
+import com.wmt.app.data.remote.dto.ImReactionEventDto
 import com.wmt.app.data.remote.dto.ImReceiptEventDto
 import com.wmt.app.data.remote.dto.ImTypingEventDto
 import com.wmt.app.data.remote.dto.toDomain
@@ -20,6 +21,7 @@ import com.wmt.app.domain.im.Presence
 class ImEventParser(moshi: Moshi) {
     private val message = moshi.adapter(ImMessageEventDto::class.java)
     private val deleted = moshi.adapter(ImMessageDeletedEventDto::class.java)
+    private val reaction = moshi.adapter(ImReactionEventDto::class.java)
     private val receipt = moshi.adapter(ImReceiptEventDto::class.java)
     private val typing = moshi.adapter(ImTypingEventDto::class.java)
     private val presence = moshi.adapter(ImPresenceEventDto::class.java)
@@ -35,6 +37,9 @@ class ImEventParser(moshi: Moshi) {
                 dto.message?.let { ImEvent.MessageUpdated(dto.conversationId, it.toDomain().inConversation(dto.conversationId)) }
             }
             "im.message.deleted" -> deleted.fromJson(json)?.let { ImEvent.MessageDeleted(it.conversationId, it.messageId) }
+            "im.reaction.updated" -> reaction.fromJson(json)?.let {
+                ImEvent.ReactionUpdated(it.conversationId, it.messageId, it.reactions.map { r -> r.toDomain() })
+            }
             "im.receipt.updated" -> receipt.fromJson(json)?.let {
                 ImEvent.ReceiptUpdated(it.conversationId, it.userId, it.lastReadMessageId, it.lastDeliveredMessageId)
             }

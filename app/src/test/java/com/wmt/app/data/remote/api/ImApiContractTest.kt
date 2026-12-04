@@ -3,6 +3,7 @@ package com.wmt.app.data.remote.api
 import com.squareup.moshi.Moshi
 import com.wmt.app.data.remote.AttachmentPartFactory
 import com.wmt.app.data.remote.dto.ImCreateConversationRequest
+import com.wmt.app.data.remote.dto.ImReactionRequest
 import com.wmt.app.data.remote.dto.ImReceiptRequest
 import kotlinx.coroutines.test.runTest
 import okhttp3.Interceptor
@@ -100,12 +101,14 @@ class ImApiContractTest {
             clientUuid = AttachmentPartFactory.textPart("6f1c"),
             body = AttachmentPartFactory.textPart("Hello"),
             attachments = emptyList(),
+            replyToId = AttachmentPartFactory.textPart("805"),
         )
 
         assertSent("POST", "/api/im/conversations/14/messages")
         val body = lastBodyText()
         assertTrue(body.contains("""name="client_uuid""""))
         assertTrue(body.contains("""name="body""""))
+        assertTrue(body.contains("""name="reply_to_id""""))
     }
 
     @Test
@@ -117,6 +120,16 @@ class ImApiContractTest {
         api.delivered(14, ImReceiptRequest(812))
         assertSent("POST", "/api/im/conversations/14/delivered")
         assertEquals("""{"message_id":812}""", lastBodyText())
+    }
+
+    @Test
+    fun `a reaction is set and taken back on the message`() = runTest {
+        api.setReaction(812, ImReactionRequest("❤️"))
+        assertSent("PUT", "/api/im/messages/812/reaction")
+        assertEquals("""{"emoji":"❤️"}""", lastBodyText())
+
+        api.clearReaction(812)
+        assertSent("DELETE", "/api/im/messages/812/reaction")
     }
 
     @Test
